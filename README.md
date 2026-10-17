@@ -5,6 +5,9 @@ not a fork of an existing media-server provider. It speaks the Stremio add-on HT
 and delegates torrents to an external Stremio-compatible streaming server that you run.
 No default add-ons, accounts, embedded torrent engine or on-device encoding are included.
 
+Release **0.1.3** uses the source-only socket host contract, publishes `.szo`
+packages, and advances add-on `skip` pagination independently of host page limits.
+
 ## Connect and use
 
 Install from `https://github.com/spool-player/spool-stremio` in Spool's provider settings.
