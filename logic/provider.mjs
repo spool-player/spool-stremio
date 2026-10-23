@@ -3,6 +3,14 @@
 const video = /\.(mkv|mp4|m4v|mov|avi|webm|ogv|ts|m2ts|mpeg|mpg)$/i;
 const finiteContainers = ['mkv', 'mp4', 'm4v', 'mov', 'avi', 'webm', 'ogv', 'ts', 'm2ts', 'mpeg', 'mpg'];
 function fail(code) { throw new Error(code); }
+function finiteSize(value) {
+    if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+    if (typeof value !== 'string' || !/^\d+$/.test(value)) return undefined;
+    const decimal = value.replace(/^0+/, '');
+    if (!decimal || decimal.length > 19 || decimal.length === 19 && decimal > '9223372036854775807') return undefined;
+    const size = Number(decimal);
+    return Number.isSafeInteger(size) ? size : decimal;
+}
 function parseUrl(value) {
     const text = String(value || '').trim();
     const match = /^(https?):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?$/.exec(text);
@@ -256,7 +264,7 @@ export function createSource(configuration, sourceHost) {
                 const rows = [];
                 stats.files.forEach((file, index) => {
                     if (file && typeof file.name === 'string' && video.test(file.name)) rows.push({ id: String(index), title: file.name,
-                        size: Number(file.length) || 0, recommended: stream.fileIdx === index, container: container(file.name) });
+                        size: finiteSize(file.length) || 0, recommended: stream.fileIdx === index, container: container(file.name) });
                 });
                 if (!rows.length) fail('torrent_no_video_files');
                 torrents[cacheKey] = rows;
@@ -296,15 +304,21 @@ export function createSource(configuration, sourceHost) {
                     if (response.status >= 300 && response.status < 400) fail('redirect_not_allowed');
                     if (response.status === 405 || response.status === 501) fail('media_head_unsupported');
                     if (response.status < 200 || response.status >= 300) fail('http_' + response.status);
+                    const contentType = String((response.headers || {})['content-type'] || '').toLowerCase();
+                    const finite = finiteContainers.indexOf(result.container) >= 0
+                        && !/mpegurl|dash\+xml|text\/|json/.test(contentType);
+                    // A manifest's length describes its playlist, not the media it references.
+                    const size = finite ? result.size || (response.status === 200
+                        ? finiteSize((response.headers || {})['content-length']) : undefined) : undefined;
                     if (download) {
-                        const contentType = String((response.headers || {})['content-type'] || '').toLowerCase();
-                        if (finiteContainers.indexOf(result.container) < 0 || /mpegurl|dash\+xml|text\/|json/.test(contentType)) fail('download_not_finite');
-                        const length = Number((response.headers || {})['content-length']);
-                        const size = result.size || (Number.isSafeInteger(length) && length > 0 ? length : 0);
-                        if (!size) fail('download_not_finite');
-                        return { url: result.url, headers: result.headers, container: result.container, size: size };
+                        if (!finite || !size) fail('download_not_finite');
+                        return { url: result.url, headers: result.headers, container: result.container,
+                            size: Number.isSafeInteger(Number(size)) ? Number(size) : undefined };
                     }
-                    return { url: result.url, headers: result.headers, container: result.container, variantId: result.variantId, playMethod: 'DirectPlay' };
+                    return { url: result.url, headers: result.headers, container: result.container,
+                        variantId: result.variantId, playMethod: 'DirectPlay',
+                        source: size ? { bitrate: 0, width: 0, height: 0, sizeBytes: size } : undefined,
+                        delivery: size ? { sizeBytes: size } : undefined };
                 });
             });
         });

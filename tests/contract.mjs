@@ -73,7 +73,7 @@ function catalogPaginationContract() {
 }
 export function run() {
     const requests = [], events = [], logs = [];
-    let headStatus = 200, contentType = 'video/mp4';
+    let headStatus = 200, contentType = 'video/mp4', contentLength = '1234';
     const host = {
         capabilities: { 'originGrants': true, 'httpMetadata': true },
         emit: (type, payload) => events.push({ type: type, payload: payload }),
@@ -82,7 +82,7 @@ export function run() {
         http: (url, options) => {
             requests.push({ url: url, options: options || {} });
             if (options && options.method === 'HEAD') return Promise.resolve({ status: headStatus, body: '', headers: {
-                'content-type': contentType, 'content-length': '1234' } });
+                'content-type': contentType, 'content-length': contentLength } });
             let body;
             if (url === origin + '/private-config/manifest.json') body = manifest;
             else if (url === server + '/settings') body = { values: { serverVersion: '4.20.8' } };
@@ -177,10 +177,17 @@ export function run() {
         }).then(result => {
             check(result.url === 'https://media.example/film.mp4?token=private' && result.headers.Authorization === 'Bearer private', 'direct playback and private headers');
             check(result.playMethod === 'DirectPlay', 'no fake transcode');
+            check(result.source.sizeBytes === 1234 && result.delivery.sizeBytes === 1234,
+                'finite direct-file HEAD total supplies original and delivery bytes');
+            check(result.source.runtimeTicks === undefined && result.delivery.runtimeTicks === undefined,
+                'catalogue metadata does not invent selected-file duration');
             return source.download({ itemId: itemId, stream: directId, mode: 'original' }, host);
         }).then(result => {
             check(result.container === 'mp4' && result.size === 1234, 'finite original download');
             return rejection(() => source.download({ itemId: itemId, stream: hlsId, mode: 'original' }, host), 'download_not_finite');
+        }).then(() => source.resolve({ itemId: itemId, stream: hlsId }, host)).then(result => {
+            check(result.source === undefined && result.delivery === undefined,
+                'manifest extension never advertises playlist length as media size');
         }).then(() => rejection(() => source.download({ itemId: itemId, mode: 'transcoded' }, host), 'download_transcode_unavailable'))
         .then(() => source.resolve({ itemId: itemId, stream: torrentId }, host)).then(result => {
             check(result.pick.kind === 'torrent', 'torrent file picker requested even with recommendation');
@@ -190,6 +197,13 @@ export function run() {
             return rejection(() => source.resolve({ itemId: itemId, stream: torrentId, file: '99' }, host), 'selected_variant_unavailable');
         }).then(() => source.download({ itemId: itemId, stream: torrentId, file: '1', mode: 'original' }, host)).then(result => {
             check(result.url === server + '/' + hash + '/1' && result.size === 1234 && result.container === 'mp4', 'server original download endpoint');
+            contentLength = '9999';
+            return source.resolve({ itemId: itemId, stream: torrentId, file: '2' }, host);
+        }).then(result => {
+            check(result.url === server + '/' + hash + '/2' && result.source.sizeBytes === 80
+                && result.delivery.sizeBytes === 80, 'chosen torrent file bytes take precedence over unrelated HEAD total');
+            check(result.source.runtimeTicks === undefined && result.delivery.runtimeTicks === undefined,
+                'torrent file without duration remains unknown');
             headStatus = 302;
             return rejection(() => source.resolve({ itemId: itemId, stream: directId }, host), 'redirect_not_allowed');
         }).then(() => {
@@ -199,6 +213,24 @@ export function run() {
             headStatus = 200; contentType = 'application/vnd.apple.mpegurl';
             return rejection(() => source.download({ itemId: itemId, stream: directId, mode: 'original' }, host), 'download_not_finite');
         }).then(() => {
+            return source.resolve({ itemId: itemId, stream: directId }, host);
+        }).then(result => {
+            check(result.source === undefined && result.delivery === undefined,
+                'manifest content type overrides a finite-looking URL');
+            contentType = 'video/mp4'; contentLength = '9007199254740992';
+            return source.resolve({ itemId: itemId, stream: directId }, host);
+        }).then(result => {
+            check(result.source.sizeBytes === '9007199254740992' && result.delivery.sizeBytes === '9007199254740992',
+                'large unsigned decimal HEAD totals remain lossless');
+            contentLength = '9223372036854775808';
+            return source.resolve({ itemId: itemId, stream: directId }, host);
+        }).then(result => {
+            check(result.source === undefined && result.delivery === undefined, 'overflowing signed-64-bit totals are omitted');
+            contentLength = '1234'; headStatus = 206;
+            return source.resolve({ itemId: itemId, stream: directId }, host);
+        }).then(result => {
+            check(result.source === undefined && result.delivery === undefined,
+                'partial response content length is not the complete representation size');
             check(JSON.stringify(logs).indexOf('private') < 0 && JSON.stringify(logs).indexOf(hash) < 0, 'operational logging excludes secrets and hashes');
         }).then(() => catalogPaginationContract());
 }
