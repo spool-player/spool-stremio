@@ -5,7 +5,7 @@ not a fork of an existing media-server provider. It speaks the Stremio add-on HT
 and delegates torrents to an external Stremio-compatible streaming server that you run.
 No default add-ons, accounts, embedded torrent engine or on-device encoding are included.
 
-Release **0.1.3** uses the source-only socket host contract, publishes `.szo`
+Release **0.1.4** uses the source-only socket host contract, publishes `.szo`
 packages, and advances add-on `skip` pagination independently of host page limits.
 
 ## Connect and use
@@ -34,8 +34,9 @@ Up/Down edit within multiline text; at the first/last displayed line they leave 
 Back exits multiline editing before closing the provider screen.
 
 Browse libraries supplied by callable catalogues; search uses catalogues advertising the
-`search` extra. Declared optional or required `skip` starts at zero and advances by delivered
-items until an empty backend page, even when backend and host page sizes differ. IDs stay opaque,
+`search` extra. Declared optional or required `skip` starts at zero and advances by consumed
+backend rows until the backend sends an empty or repeated page, even when backend and host page
+sizes differ or individual records are malformed. IDs stay opaque,
 and series metadata supplies seasons and episode IDs. Required-extra catalogues that cannot be
 called without configuration are not advertised. A stream-only add-on supplies nothing to browse;
 add a catalogue add-on.
@@ -46,6 +47,8 @@ streams play directly with the add-on's `behaviorHints.proxyHeaders.request`. To
 creates the torrent through your server, reads its actual file list and asks which video to
 play (the add-on's `fileIdx` recommendation is marked). Retry is available when metadata has
 not yet arrived. Only an enumerated file index is accepted, never arbitrary paths or indices.
+The picker keeps add-on and stream order. Playback includes inline and add-on subtitle files on
+the selected media origin, as Spool fetches them with that stream's request headers.
 
 ## External streaming server
 
@@ -107,7 +110,7 @@ python3 tools/check-sdk.py
 cmake -S sdk -B build/sdk -G Ninja && cmake --build build/sdk
 build/sdk/provider-contract-runner tests/contract.mjs
 QV4_FORCE_INTERPRETER=1 build/sdk/provider-contract-runner tests/contract.mjs
-node tests/network-smoke.mjs --live
+node tests/network-smoke.mjs
 VERSION=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')
 python3 sdk/spool-provider.py build . --output "dist/spool.stremio-$VERSION.szo"
 python3 sdk/spool-provider.py validate "dist/spool.stremio-$VERSION.szo"
@@ -118,7 +121,8 @@ bytes. The pinned SDK is unchanged; pass `--output` explicitly rather than using
 its historical default filename. Existing published package URLs remain unchanged.
 
 The Qt contract drives the public provider operations against scripted protocol responses,
-including consent, paging, series, headers, real file choice and finite download rejection.
+including malformed payloads, credential-safe failures, consent, paging, series, subtitles,
+real file choice, finite download rejection and concurrent requests.
 The network smoke drives HTTP through a local legal-content add-on/server protocol fixture,
 consumes the negotiated bytes, and with `--live` checks Cinemeta's real manifest/catalog/meta/search.
 It is a protocol fixture, not a claim that a torrent engine or mpv was tested.
@@ -135,7 +139,7 @@ actual locally owned/legal MP4 bytes, including Range support; without it the fi
 serves deterministic wire-test bytes, not a playable video. Stop with SIGINT/SIGTERM. Torrent
 create/stats/file endpoints are protocol fixtures only, never a claim of P2P engine verification.
 
-Push a tag matching the manifest (`v0.1.1`) after the final SDK pin is tested. The release workflow
+Push a tag matching the manifest version after the final SDK pin is tested. The release workflow
 checks the pin, runs Qt JIT/interpreter contracts and local HTTP smoke, validates the reproducible
 archive and publishes the archive plus its real `spool-provider.json` feed. Curated entries must
 use the published asset URL, exact archive size and SHA-256, never placeholders.
