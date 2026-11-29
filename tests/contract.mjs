@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 import { createSource } from '../logic/provider.mjs';
+import { runHardeningContract } from './hardening-contract.mjs';
 function check(value, message) { if (!value) throw new Error('contract: ' + message); }
 function rejection(operation, code) {
     return Promise.resolve().then(operation).then(() => { throw new Error('contract: expected ' + code); }, error => {
@@ -232,5 +233,5 @@ export function run() {
             check(result.source === undefined && result.delivery === undefined,
                 'partial response content length is not the complete representation size');
             check(JSON.stringify(logs).indexOf('private') < 0 && JSON.stringify(logs).indexOf(hash) < 0, 'operational logging excludes secrets and hashes');
-        }).then(() => catalogPaginationContract());
+        }).then(() => catalogPaginationContract()).then(() => runHardeningContract());
 }
