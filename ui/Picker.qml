@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: 0BSD
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import Spool
@@ -16,107 +17,153 @@ FocusScope {
 
     function message(code) {
         const messages = {
-            "streaming_server_required": "This torrent needs a streaming server. Set one in Manage Stremio add-ons, then try again.",
-            "unsupported_stream": "This add-on returned an external player, browser or unsupported stream. Choose an HTTP stream or torrent.",
+            "streaming_server_required":
+            "This torrent needs a streaming server. Set one in Manage Stremio add-ons, then try again.",
+            "unsupported_stream":
+            "This add-on returned an external player, browser or unsupported stream. Choose an HTTP stream or torrent.",
             "nothing_to_play": "No streams were returned. Check that your add-ons support this title.",
-            "torrent_metadata_unavailable": "The server has not returned the torrent file list yet. Wait a moment and retry, or choose another stream.",
+            "torrent_metadata_unavailable":
+            "The server has not returned the torrent file list yet. Wait a moment and retry, or choose another stream.",
             "torrent_no_video_files": "This torrent contains no supported video files. Choose another stream.",
             "selected_variant_unavailable": "This choice expired or is no longer available. Go back and choose again.",
             "origin_denied": "Connection permission was not granted. Choose another stream.",
-            "redirect_not_allowed": "This media address redirects. Redirected destinations cannot be safely approved here. Choose a direct stream.",
-            "redirect_origin_not_allowed": "An add-on requested an unapproved server. Open Manage Stremio add-ons and review its additional connections before retrying.",
-            "media_head_unsupported": "This server rejects HEAD preflight (HTTP 405/501). This provider cannot safely preflight that stream; choose another.",
-            "download_not_finite": "This is not a downloadable complete media file. Choose a stream with a supported video filename, not HLS/DASH.",
-            "network_error": "Could not reach the add-on or streaming server. Check the connection and retry."
-        };
-        return messages[code] || (String(code).startsWith("http_") ? "The server returned HTTP " + String(code).slice(5) + ". The link may have expired; choose another stream." : "Could not load this choice. Retry or choose another stream.");
+            "redirect_not_allowed":
+            "This media address redirects. Redirected destinations cannot be safely approved here. Choose a direct stream.",
+            "redirect_origin_not_allowed":
+            "An add-on requested an unapproved server. Open Manage Stremio add-ons and review its additional connections before retrying.",
+            "media_head_unsupported":
+            "This server rejects HEAD preflight (HTTP 405/501). This provider cannot safely preflight that stream; choose another.",
+            "download_not_finite":
+            "This is not a downloadable complete media file. Choose a stream with a supported video filename, not HLS/DASH.",
+            "network_error": "Could not reach the add-on or streaming server. Check the connection and retry.",
+            "request_timeout": "The server took too long to respond. Try again.",
+            "operation_timeout": "The server took too long to respond. Try again.",
+            "http_401":
+            "The server rejected the stream credentials. Refresh your add-on configuration or choose another stream.",
+            "http_403":
+            "The server denied access to the stream. Check your add-on configuration or choose another stream.",
+            "http_429": "The server is rate limiting requests. Wait a moment and try again.",
+            "invalid_stream_headers":
+            "The add-on provided invalid request headers for this stream. Choose another stream.",
+            "media_empty": "The server returned an empty response for this media. Choose another stream.",
+            "configuration_changed": "Add-on settings changed. Choose a stream again."
+        }
+        const status = /^http_([1-5][0-9]{2})$/.exec(code)
+        if (Object.prototype.hasOwnProperty.call(messages, code))
+            return messages[code]
+        return status ? "The server returned HTTP " + status[1] + ". The link may have expired; choose another stream." :
+                        "Could not load this choice. Retry or choose another stream."
     }
     function args() {
         const result = {
             "itemId": provider.arguments.itemId,
             "stream": stream
-        };
+        }
         if (file !== null && file !== undefined)
-            result.file = file;
-        return result;
+            result.file = file
+        return result
     }
     function load() {
-        busy = true;
-        error = "";
+        busy = true
+        error = ""
         if (stage === "consent") {
-            busy = false;
-            return;
+            busy = false
+            InputKeys.focus(confirmButton)
+            return
         }
         provider.requestList(stage === "torrent" ? "files" : "streams", args()).then(() => {
-            busy = false;
-            InputKeys.focus(list);
+            busy = false
+            InputKeys.focus(list)
         }, code => {
-            busy = false;
-            error = message(code);
-        });
+            busy = false
+            error = message(code)
+        })
     }
     function prepare() {
-        busy = true;
-        error = "";
+        busy = true
+        error = ""
         provider.request("prepare", args()).then(result => {
-            busy = false;
-            destination = result.origin;
-            destinationApproved = result.approved;
-            stage = "consent";
+            busy = false
+            destination = result.origin
+            destinationApproved = result.approved
+            stage = "consent"
+            InputKeys.focus(confirmButton)
         }, code => {
-            busy = false;
-            error = message(code);
-        });
+            busy = false
+            error = message(code)
+        })
     }
     function select(record) {
         if (record.disabled) {
-            error = message(record.reason);
-            return;
+            error = message(record.reason)
+            return
         }
         if (stage === "stream") {
-            stream = record.id;
+            stream = record.id
             if (record.kind === "Torrent") {
-                stage = "torrent";
-                file = null;
-                load();
+                stage = "torrent"
+                file = null
+                load()
             } else
-                prepare();
+                prepare()
         } else {
-            file = record.id;
-            prepare();
+            file = record.id
+            prepare()
         }
     }
     function finish() {
-        busy = true;
-        error = "";
-        const grant = destinationApproved ? Promise.resolve() : provider.allowOrigin(destination).then(() => provider.request("approveOrigin", {
-                "origin": destination
-            }));
+        busy = true
+        error = ""
+        const grant = destinationApproved ? Promise.resolve() : provider.allowOrigin(destination).then(()
+                                                                                                       => provider.request(
+                                                                                                              "approveOrigin",
+                                                                                                              {
+                                                                                                                  "origin": destination
+                                                                                                              }))
         grant.then(() => {
-            busy = false;
-            provider.complete(args());
+            busy = false
+            provider.complete(args())
         }, code => {
-            busy = false;
-            error = message(code);
-        });
+            busy = false
+            error = message(code)
+        })
+    }
+    function showStreams() {
+        stage = "stream"
+        stream = ""
+        file = null
+        destination = ""
+        load()
     }
     function back() {
-        stage = "stream";
-        stream = "";
-        file = null;
-        destination = "";
-        load();
+        if (stage === "stream" || busy)
+            return false
+        showStreams()
+        return true
+    }
+    function routeKey(key, phase, repeat) {
+        if (!list.activeFocus || phase !== "press" || busy)
+            return false
+        if (key === Qt.Key_Down && list.currentIndex < list.count - 1) {
+            list.incrementCurrentIndex()
+            return true
+        }
+        if (key === Qt.Key_Up && list.currentIndex > 0) {
+            list.decrementCurrentIndex()
+            return true
+        }
+        return false
     }
     function size(bytes) {
         if (!bytes)
-            return "Size unknown";
-        let value = Number(bytes), unit = 0;
-        const units = ["B", "KB", "MB", "GB", "TB"];
+            return "Size unknown"
+        let value = Number(bytes), unit = 0
+        const units = ["B", "KB", "MB", "GB", "TB"]
         while (value >= 1000 && unit < units.length - 1) {
-            value /= 1000;
-            unit++;
+            value /= 1000
+            unit++
         }
-        return value.toFixed(unit > 1 ? 1 : 0) + " " + units[unit];
+        return value.toFixed(unit > 1 ? 1 : 0) + " " + units[unit]
     }
     Component.onCompleted: load()
     ColumnLayout {
@@ -124,13 +171,18 @@ FocusScope {
         anchors.margins: Metrics.pageMarginPx
         spacing: Metrics.scaled(12)
         AppText {
-            text: root.stage === "torrent" ? "Choose a file from this torrent" : root.stage === "consent" ? "Confirm connection" : "Choose a stream"
+            text: root.stage === "torrent" ? "Choose a file from this torrent" : root.stage === "consent" ? "Confirm connection" :
+                                                                                                            "Choose a stream"
             font.pixelSize: Metrics.titleSizePx
             font.weight: Font.DemiBold
         }
         SecondaryText {
             Layout.fillWidth: true
-            text: root.busy ? (root.stage === "torrent" ? "Fetching the file list from your server…" : "Loading…") : root.error || (root.stage === "torrent" ? "Choose the actual video file. The add-on's recommended file is marked." : root.stage === "consent" ? "Connects to " + root.destination : "Stream details come from your add-ons. HTTP plays directly; torrents use your configured server.")
+            text: root.busy ? (root.stage === "torrent" ? "Fetching the file list from your server…" : "Loading…") :
+                              root.error || (root.stage === "torrent"
+                                             ? "Choose the actual video file. The add-on's recommended file is marked." :
+                                               root.stage === "consent" ? "Connects to " + root.destination :
+                                                                          "Stream details come from your add-ons. HTTP plays directly; torrents use your configured server.")
             wrapMode: Text.WordWrap
         }
         SecondaryText {
@@ -149,20 +201,30 @@ FocusScope {
             keyNavigationEnabled: true
             model: root.provider ? root.provider.rows : null
             delegate: MenuRow {
+                id: streamRow
                 required property var record
                 required property int index
                 width: list.width
                 label: record.title
-                detail: root.stage === "torrent" ? root.size(record.size) + (record.recommended ? " · Recommended by add-on" : "") : [record.addon, record.kind, record.detail, record.disabled ? root.message(record.reason) : ""].filter(part => part).join(" · ")
+                detail: root.stage === "torrent" ? root.size(record.size) + (record.recommended ? " · Recommended by add-on" :
+                                                                                                  "") : [record.addon,
+                                                                                                         record.kind,
+                                                                                                         record.detail,
+                                                                                                         record.disabled
+                                                                                                         ? root.message(
+                                                                                                               record.reason) :
+                                                                                                           ""].filter(
+                                                       part => part).join(" · ")
                 iconName: record.disabled ? "block" : record.kind === "Torrent" ? "folder" : "play_arrow"
-                highlighted: ListView.isCurrentItem && list.activeFocus
+                highlighted: streamRow.ListView.isCurrentItem && list.activeFocus
                 onHovered: list.currentIndex = index
                 onActivated: if (!root.busy)
-                    root.select(record)
+                                 root.select(record)
             }
             function activate() {
-                if (currentItem)
-                    currentItem.activated();
+                const row = list.currentItem as MenuRow
+                if (row)
+                    row.activated()
             }
         }
         Item {
@@ -181,7 +243,7 @@ FocusScope {
                 kind: "flat"
                 visible: root.stage !== "stream"
                 enabled: !root.busy
-                onClicked: root.back()
+                onClicked: root.showStreams()
             }
             ActionButton {
                 text: "Retry"
@@ -190,7 +252,12 @@ FocusScope {
                 onClicked: root.load()
             }
             ActionButton {
-                text: root.provider && root.provider.arguments.download ? "Allow and download original" : "Allow and play"
+                id: confirmButton
+                text: root.provider && root.provider.arguments.download ? (root.destinationApproved
+                                                                           ? "Download original" :
+                                                                             "Allow and download original") : (
+                                                                              root.destinationApproved ? "Play" :
+                                                                                                         "Allow and play")
                 visible: root.stage === "consent"
                 enabled: !root.busy
                 onClicked: root.finish()

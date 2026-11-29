@@ -11,9 +11,11 @@ const bytes = mediaIndex >= 0 ? readFileSync(process.argv[mediaIndex + 1])
     : Buffer.from('Spool original legal-content HTTP protocol fixture\n');
 let origin;
 const manifest = { id: 'legal.fixture', name: 'Legal fixture', version: '1.0.0', types: ['movie'],
-    resources: ['catalog', 'meta', 'stream'], catalogs: [{ id: 'legal', type: 'movie', extra: [{ name: 'search' }] }] };
+    resources: ['catalog', 'meta', 'stream', 'subtitles'], catalogs: [{ id: 'legal', type: 'movie', extra: [{ name: 'search' }] }] };
 const meta = { id: 'legal-film', type: 'movie', name: 'Legal protocol film' };
+const captions = 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nLocal protocol fixture\n';
 let torrentCreated = false;
+let subtitleAuthorization;
 const fixture = http.createServer((request, response) => {
     let body = '';
     request.on('data', chunk => { body += chunk; });
@@ -25,9 +27,19 @@ const fixture = http.createServer((request, response) => {
         else if (path.startsWith('/catalog/movie/legal')) value = { metas: [meta] };
         else if (path === '/meta/movie/legal-film.json') value = { meta };
         else if (path === '/stream/movie/legal-film.json') value = { streams: [
-            { name: 'Original HTTP', url: origin + '/original.mp4' }, { name: 'Original torrent file', infoHash: hash, fileIdx: 0 }
+            { name: 'Original HTTP', url: origin + '/original.mp4', behaviorHints: {
+                proxyHeaders: { request: { Authorization: 'Bearer local-legal-fixture' } }
+            } }, { name: 'Original torrent file', infoHash: hash, fileIdx: 0 }
         ] };
-        else if (path === '/' + hash + '/create' && request.method === 'POST') {
+        else if (path === '/subtitles/movie/legal-film.json') {
+            assert.equal(request.headers.authorization, undefined);
+            value = { subtitles: [{ id: 'local-eng', lang: 'eng', url: origin + '/legal-film.vtt' }] };
+        } else if (path === '/legal-film.vtt') {
+            subtitleAuthorization = request.headers.authorization;
+            response.writeHead(200, { 'Content-Type': 'text/vtt' });
+            response.end(captions);
+            return;
+        } else if (path === '/' + hash + '/create' && request.method === 'POST') {
             const input = JSON.parse(body);
             assert.equal(input.torrent.infoHash, hash);
             assert.equal(input.guessFileIdx, false);
@@ -37,6 +49,7 @@ const fixture = http.createServer((request, response) => {
             assert.equal(torrentCreated, true);
             value = { files: [{ name: 'Legal-film.mp4', length: bytes.length }, { name: 'license.txt', length: 20 }] };
         } else if (path === '/original.mp4' || path === '/' + hash + '/0') {
+            if (path === '/original.mp4') assert.equal(request.headers.authorization, 'Bearer local-legal-fixture');
             let status = 200, start = 0, end = bytes.length - 1;
             const headers = { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes' };
             if (request.headers.range) {
@@ -110,17 +123,20 @@ if (process.argv.includes('--serve')) {
     const streams = (await source.streams({ itemId }, host)).items;
     const direct = await source.resolve({ itemId, stream: streams[0].id }, host);
     assert.equal(direct.playMethod, 'DirectPlay');
-    assert.deepEqual(Buffer.from(await (await fetch(direct.url)).arrayBuffer()), bytes);
+    assert.deepEqual(Buffer.from(await (await fetch(direct.url, { headers: direct.headers })).arrayBuffer()), bytes);
+    assert.equal(direct.streams[0].language, 'eng');
+    assert.equal(await (await fetch(direct.streams[0].url, { headers: direct.headers })).text(), captions);
+    assert.equal(subtitleAuthorization, 'Bearer local-legal-fixture');
     const download = await source.download({ itemId, mode: 'original', stream: streams[0].id }, host);
     assert.equal(download.size, bytes.length);
-    assert.deepEqual(Buffer.from(await (await fetch(download.url)).arrayBuffer()), bytes);
+    assert.deepEqual(Buffer.from(await (await fetch(download.url, { headers: download.headers })).arrayBuffer()), bytes);
     assert.equal((await source.resolve({ itemId, stream: streams[1].id }, host)).pick.kind, 'torrent');
     const files = (await source.files({ itemId, stream: streams[1].id }, host)).items;
     assert.equal(files.length, 1);
     const torrent = await source.download({ itemId, mode: 'original', stream: streams[1].id, file: files[0].id }, host);
     assert.equal(torrent.url, origin + '/' + hash + '/0');
     assert.deepEqual(Buffer.from(await (await fetch(torrent.url)).arrayBuffer()), bytes);
-    console.log('Local HTTP add-on/server smoke passed: manifest, catalog, meta, search, picker, HEAD, original bytes and torrent-file selection');
+    console.log('Local HTTP add-on/server smoke passed: manifest, catalog, meta, search, picker, HEAD, original bytes, subtitle headers and torrent-file selection');
     if (process.argv.includes('--live')) {
         const liveOrigin = 'https://v3-cinemeta.strem.io';
         const allowed = new Set([liveOrigin]);

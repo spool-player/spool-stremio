@@ -14,24 +14,25 @@ FocusScope {
     readonly property var listedOrigins: visibleOrigins()
     function back() {
         if (!addons.activeFocus && !images.activeFocus)
-            return false;
-        Qt.inputMethod.hide();
-        InputKeys.focus(cancelButton);
-        return true;
+            return false
+        Qt.inputMethod.hide()
+        InputKeys.focus(cancelButton)
+        return true
     }
     function routeKey(key, phase, repeat) {
-        const field = addons.activeFocus ? addons : images.activeFocus ? images : null;
+        const field = addons.activeFocus ? addons : images.activeFocus ? images : null
         if (!field || phase !== "press")
-            return false;
+            return false
         if (key === Qt.Key_Up && field.cursorRectangle.y <= field.topPadding + 1) {
-            InputKeys.focus(field === images ? serverField : cancelButton);
-            return true;
+            InputKeys.focus(field === images ? serverField : cancelButton)
+            return true
         }
-        if (key === Qt.Key_Down && field.cursorRectangle.y + field.cursorRectangle.height >= field.contentHeight + field.topPadding - 1) {
-            InputKeys.focus(field === addons ? serverField : cancelButton);
-            return true;
+        if (key === Qt.Key_Down && field.cursorRectangle.y + field.cursorRectangle.height >= field.contentHeight
+                + field.topPadding - 1) {
+            InputKeys.focus(field === addons ? serverField : cancelButton)
+            return true
         }
-        return false;
+        return false
     }
 
     function message(code) {
@@ -40,83 +41,109 @@ FocusScope {
             "duplicate_addon": "Each add-on can be added once.",
             "invalid_manifest_url": "Use the full add-on URL ending in /manifest.json, without a query or fragment.",
             "invalid_url": "Enter an HTTP(S) URL without embedded credentials or a fragment.",
+            "invalid_server_url": "Enter a streaming server URL without a query string.",
             "https_required": "Public servers require HTTPS. HTTP is allowed only on a local network or this device.",
             "invalid_origin": "Additional permissions need an origin only, such as https://images.example.org.",
             "invalid_manifest": "The add-on did not return a compatible Stremio manifest.",
-            "addon_configuration_required": "Configure this add-on in your browser first, then paste the full manifest link it provides.",
-            "unsupported_addon_resources": "This add-on provides no catalogue, metadata or stream resources Spool can use.",
+            "addon_configuration_required":
+            "Configure this add-on in your browser first, then paste the full manifest link it provides.",
+            "unsupported_addon_resources":
+            "This add-on provides no catalogue, metadata, stream or subtitle resources Spool can use.",
             "invalid_streaming_server": "This server did not return Stremio streaming-server settings.",
             "origin_denied": "Connection permission was not granted. Nothing was saved.",
             "redirect_not_allowed": "Redirects are not followed. Enter the final manifest or server address.",
-            "redirect_origin_not_allowed": "An add-on requested another server. Review discovered connections, or add its trusted origin below before saving.",
-            "network_error": "Could not connect. Check the address and that the server is running."
-        };
-        return messages[code] || (String(code).startsWith("http_") ? "The server returned HTTP " + String(code).slice(5) + ". Check its URL and access settings." : "Could not validate these settings. Check the URLs and try again.");
+            "redirect_origin_not_allowed":
+            "An add-on requested another server. Review discovered connections, or add its trusted origin below before saving.",
+            "network_error": "Could not connect. Check the address and that the server is running.",
+            "request_timeout": "The server took too long to respond. Try again.",
+            "operation_timeout": "The server took too long to respond. Try again.",
+            "http_401": "The server rejected the credentials. Check the add-on configuration or server access settings.",
+            "http_403": "The server denied access. Check the add-on configuration or server access settings.",
+            "http_429": "The server is rate limiting requests. Wait a moment and try again.",
+            "configuration_changed":
+            "These settings changed while validation was running. Review the addresses and try again."
+        }
+        const status = /^http_([1-5][0-9]{2})$/.exec(code)
+        if (Object.prototype.hasOwnProperty.call(messages, code))
+            return messages[code]
+        return status ? "The server returned HTTP " + status[1] + ". Check its URL and access settings." :
+                        "Could not validate these settings. Check the URLs and try again."
     }
     function lines(text) {
-        return text.split(/\n/).map(value => value.trim()).filter(value => value.length > 0);
+        return text.split(/\n/).map(value => value.trim()).filter(value => value.length > 0)
     }
     function visibleOrigins() {
-        const urls = lines(addons.text).concat(serverField.text ? [serverField.text] : []).concat(lines(images.text));
+        const urls = lines(addons.text).concat(serverField.text ? [serverField.text] : []).concat(lines(images.text))
         const origins = urls.map(url => {
-            const match = /^https?:\/\/[^/?#]+/i.exec(url);
-            return match ? match[0].toLowerCase().replace(/^https:\/\/(.*):443$/, "https://$1").replace(/^http:\/\/(.*):80$/, "http://$1") : "";
-        }).filter(origin => origin.length > 0);
-        return origins.filter((origin, index) => origins.indexOf(origin) === index);
+            const match = /^(https?):\/\/(\[[a-f0-9:]+\]|[a-z0-9.-]+)(?::([0-9]+))?(?=[/?#]|$)/i.exec(url)
+            if (!match)
+                return ""
+            const scheme = match[1].toLowerCase()
+            const port = Number(match[3])
+            return scheme + "://" + match[2].toLowerCase() + (port && port !== (scheme === "https" ? 443 : 80) ? ":" + port :
+                                                                                                                 "")
+        }).filter(origin => origin.length > 0)
+        return origins.filter((origin, index) => origins.indexOf(origin) === index)
     }
     function save() {
-        busy = true;
-        error = "";
+        busy = true
+        error = ""
         const input = {
             "addons": lines(addons.text),
             "server": serverField.text.trim(),
             "imageOrigins": lines(images.text).concat(reviewOrigins)
-        };
-        provider.request("validateUrls", input).then(result => {
-            const origins = result.addons.map(addon => addon.origin).concat(result.serverOrigin ? [result.serverOrigin] : []).concat(result.imageOrigins);
-            let chain = Promise.resolve();
+        }
+        root.provider.request("validateUrls", input).then(result => {
+            const origins = result.addons.map(addon => addon.origin).concat(result.serverOrigin ? [result.serverOrigin] :
+                                                                                                  []).concat(
+                      result.imageOrigins)
+            let chain = Promise.resolve()
             origins.filter((origin, index) => origins.indexOf(origin) === index).forEach(origin => {
-                chain = chain.then(() => provider.allowOrigin(origin));
-            });
+                chain = chain.then(() => root.provider.allowOrigin(origin))
+            })
             return chain.then(() => {
-                images.text = input.imageOrigins.join("\n");
-                return provider.request("inspectConnections", input);
+                images.text = input.imageOrigins.join("\n")
+                return root.provider.request("inspectConnections", input)
             }).then(inspected => {
                 if (inspected.origins.length > 0) {
-                    reviewOrigins = inspected.origins;
-                    reviewDescription = inspected.connections.map(connection => connection.addon + ": " + connection.origin + " (" + connection.purpose + ")").join("\n");
-                    busy = false;
-                    return null;
+                    reviewOrigins = inspected.origins
+                    reviewDescription = inspected.connections.map(connection => connection.addon + ": " + connection.origin
+                                                                                + " (" + connection.purpose + ")").join(
+                                "\n")
+                    busy = false
+                    return null
                 }
-                return provider.request("configure", input);
-            });
+                return root.provider.request("configure", input)
+            })
         }).then(result => {
             if (!result)
-                return;
-            busy = false;
-            provider.complete(provider.role === "login" ? result : {
-                "configuration": result.configuration
-            });
+                return
+            busy = false
+            root.provider.complete(root.provider.role === "login" ? result : {
+                                                                        "configuration": result.configuration
+                                                                    })
         }, code => {
-            busy = false;
-            error = message(code);
-        });
+            busy = false
+            error = message(code)
+        })
     }
     Component.onCompleted: {
-        if (provider.role === "settings") {
-            busy = true;
-            provider.request("configuration", {}).then(result => {
-                addons.text = result.configuration.addons.map(addon => addon.url).join("\n");
-                serverField.text = result.configuration.server || "";
-                const serviceOrigins = result.configuration.addons.map(addon => addon.url.match(/^https?:\/\/[^/]+/)[0]);
+        if (root.provider.role === "settings") {
+            busy = true
+            root.provider.request("configuration", {}).then(result => {
+                addons.text = result.configuration.addons.map(addon => addon.url).join("\n")
+                serverField.text = result.configuration.server || ""
+                const serviceOrigins = result.configuration.addons.map(addon => addon.url.match(/^https?:\/\/[^/]+/)[0])
                 if (serverField.text)
-                    serviceOrigins.push(serverField.text.match(/^https?:\/\/[^/]+/)[0]);
-                images.text = result.configuration.approvedOrigins.filter(origin => serviceOrigins.indexOf(origin) < 0).join("\n");
-                busy = false;
+                    serviceOrigins.push(serverField.text.match(/^https?:\/\/[^/]+/)[0])
+                images.text = result.configuration.approvedOrigins.filter(origin => serviceOrigins.indexOf(origin) < 0).join(
+                            "\n")
+
+                busy = false
             }, code => {
-                busy = false;
-                error = message(code);
-            });
+                busy = false
+                error = message(code)
+            })
         }
     }
     ScrollView {
@@ -126,7 +153,8 @@ FocusScope {
             width: parent.width
             spacing: Metrics.scaled(12)
             AppText {
-                text: root.provider && root.provider.role === "settings" ? "Manage Stremio add-ons" : "Connect Stremio add-ons"
+                text: root.provider && root.provider.role === "settings" ? "Manage Stremio add-ons" :
+                                                                           "Connect Stremio add-ons"
                 font.pixelSize: Metrics.titleSizePx
                 font.weight: Font.DemiBold
             }
@@ -228,13 +256,15 @@ FocusScope {
             }
             SecondaryText {
                 Layout.fillWidth: true
-                text: "Before continuing, allow this account to connect to these exact origins:\n" + root.listedOrigins.join("\n")
+                text: "Before continuing, allow this account to connect to these exact origins:\n"
+                      + root.listedOrigins.join("\n")
                 wrapMode: Text.WordWrap
             }
             SecondaryText {
                 Layout.fillWidth: true
                 visible: root.reviewOrigins.length > 0
-                text: "More connections needed\n" + root.reviewDescription + "\nSpool has not connected to these new hosts. Allowing them exposes your IP address and what you browse to them. Other hosts stay blocked. Cancel keeps previous provider settings; any already-approved connection permissions remain until you remove this account."
+                text: "More connections needed\n" + root.reviewDescription
+                      + "\nSpool has not connected to these new hosts. Allowing them exposes your IP address and what you browse to them. Other hosts stay blocked. Cancel keeps previous provider settings; any already-approved connection permissions remain until you remove this account."
                 wrapMode: Text.WordWrap
             }
             SecondaryText {
@@ -256,7 +286,8 @@ FocusScope {
                     onClicked: root.provider.close()
                 }
                 ActionButton {
-                    text: root.reviewOrigins.length > 0 ? "Allow these additional origins and save" : "Allow listed origins and save"
+                    text: root.reviewOrigins.length > 0 ? "Allow these additional origins and save" :
+                                                          "Allow listed origins and save"
                     enabled: !root.busy
                     onClicked: root.save()
                 }
