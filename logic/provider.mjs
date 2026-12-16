@@ -1126,7 +1126,8 @@ export function createSource(configuration, sourceHost) {
             const entry = video ? episodeItem(video, parent, parentId) : defined({ id: key(['series', state.video_id, record._id]),
                 title: episode === undefined ? 'Episode' : 'Episode ' + episode, type: 'Episode', seriesId: parentId,
                 seriesName: words(record.name) || record._id }, { season: season, episode: episode,
-                seasonId: season === undefined ? undefined : key([parentId, String(season)]) });
+                seasonId: season === undefined ? undefined : key([parentId, String(season)]),
+                playable: lookupOnly('series', state.video_id) ? false : undefined });
             return defined(entry, Object.assign({ seriesPosterTag: image(record.poster), posterTag: entry.posterTag || image(record.poster) }, progress));
         }
         const result = libraryEntry(record), rich = parent && item(parent, record.type);

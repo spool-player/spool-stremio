@@ -646,6 +646,11 @@ function playableItems() {
         return live(f, { addons: streamless });
     }).then(value => {
         source = value;
+        return source.resume({ limit: 10 }, f.host);
+    }).then(page => {
+        // The series' metadata is not loaded yet, so its episode is built from the library entry alone.
+        equal(page.items.map(entry => [entry.title, entry.playable]), [['Temporary Film', false], ['Episode 2', false],
+            ['Beta Film', false]], 'without a stream add-on, Continue Watching entries are lookups');
         return Promise.all([source.details({ itemId: film }, f.host), source.details({ itemId: show }, f.host),
             source.details({ itemId: episode }, f.host), source.browse({ parentId: libraryId, limit: 10 }, f.host)]);
     }).then(values => {
