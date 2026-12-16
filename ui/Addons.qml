@@ -99,6 +99,20 @@ FocusScope {
         return status ? "The server returned HTTP " + status[1] + ". Check its URL and access settings." :
                         "Could not validate these settings. Check the URLs and try again."
     }
+    // Why an account add-on is not used; the provider reports a code, never the add-on's URL.
+    function skipReason(code) {
+        const reasons = {
+            "local_files": "works only inside the Stremio app",
+            "legacy_addon": "uses Stremio's old add-on protocol, which Spool does not support",
+            "https_required": "uses plain HTTP, which Spool allows only on your local network",
+            "invalid_url": "its address is not one Spool can use",
+            "unsupported_addon_resources": "offers no catalogues, streams or subtitles Spool can use",
+            "invalid_manifest": "its manifest is not compatible",
+            "duplicate_addon": "installed twice",
+            "addon_limit": "Spool uses at most 32 add-ons from an account"
+        }
+        return Object.prototype.hasOwnProperty.call(reasons, code) ? reasons[code] : "cannot be used here"
+    }
     function unique(values) {
         return values.filter((value, index) => values.indexOf(value) === index)
     }
@@ -404,9 +418,11 @@ FocusScope {
             }
             SecondaryText {
                 Layout.fillWidth: true
-                visible: (root.account.skipped || 0) > 0
-                text: root.account.skipped + (root.account.skipped === 1 ? " add-on is" : " add-ons are")
-                      + " skipped: Spool cannot use it here (for example local files, or an add-on that needs configuring first)."
+                visible: (root.account.skippedAddons || []).length > 0
+                text: "Not used by Spool:\n" + (root.account.skippedAddons || []).map(addon => addon.name + ": "
+                                                                                               + root.skipReason(
+                                                                                                   addon.reason)).join(
+                          "\n")
                 wrapMode: Text.WordWrap
             }
             SecondaryText {

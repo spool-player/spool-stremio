@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Stremio account mode against a scripted api.strem.io and add-ons. No live account is contacted.
 import { createSource } from '../logic/provider.mjs';
+import * as real from './addon-manifests.mjs';
 
 const api = 'https://api.strem.io/api/';
 const email = 'viewer@example.org', password = 'correct horse battery staple', authKey = 'account-session-key';
@@ -24,8 +25,8 @@ const collection = [
     { transportUrl: 'http://127.0.0.1:11470/local-addon/manifest.json', manifest: { id: 'org.stremio.local', name: 'Local Files',
         resources: ['catalog', 'meta', 'stream'], types: ['movie', 'other'], catalogs: [] }, flags: { official: true, protected: false } },
     { transportUrl: streamsUrl, manifest: streamManifest, flags: { official: false, protected: false } },
-    { transportUrl: 'https://configure.example/manifest.json', manifest: Object.assign({}, streamManifest, { id: 'needs.setup',
-        behaviorHints: { configurable: true, configurationRequired: true } }) },
+    { transportUrl: 'https://opensubtitles.example/stremio/v1', manifest: { id: 'org.stremio.opensubtitles', name: 'OpenSubtitles',
+        version: '1.0.0', resources: ['subtitles'], types: ['movie', 'series'], catalogs: [] } },
     { transportUrl: 'http://public.example/manifest.json', manifest: streamManifest },
     { transportUrl: cataloguesUrl, manifest: keyedManifest },
     { transportUrl: 'https://addons.example/manifest.json', manifest: { id: 'addon.catalogs', name: 'Add-on catalogs',
@@ -154,8 +155,12 @@ function fixture() {
     };
     return f;
 }
+// What the test collection's unusable add-ons are skipped for, in account order: names and codes, never URLs.
+const skippedAddons = [{ name: 'Local Files', reason: 'local_files', streams: true },
+    { name: 'OpenSubtitles', reason: 'legacy_addon', streams: false }, { name: 'Streams', reason: 'https_required', streams: true },
+    { name: 'Add-on catalogs', reason: 'unsupported_addon_resources', streams: false }, { name: 'Streams', reason: 'duplicate_addon', streams: true }];
 const signedIn = { account: { authKey: authKey, user: 'user-1', email: email }, server: '', pendingAddons: [], mediaOrigins: [],
-    artworkOrigins: [], skipped: 5, approvedOrigins: [cinemeta, streams, catalogues, companion], addons: [
+    artworkOrigins: [], skipped: skippedAddons, approvedOrigins: [cinemeta, streams, catalogues, companion], addons: [
         { url: cinemeta + '/manifest.json', manifest: cinemetaManifest }, { url: streamsUrl, manifest: streamManifest },
         { url: cataloguesUrl, manifest: keyedManifest }] };
 function live(f, changes) {
@@ -180,7 +185,7 @@ function signIn() {
     }).then(() => rejects(() => source.finishSignIn({}, f.host), 'sign_in_required'))
         .then(() => source.signIn({ email: ' ' + email + ' ', password: password }, f.host)).then(result => {
             equal(result, { origins: [cinemeta, streams, catalogues], addons: 3, skipped: 5 },
-                'usable add-on hosts in account order; local, unconfigured, plain-HTTP, unsupported and duplicate add-ons skipped');
+                'usable add-on hosts in account order; local, legacy, plain-HTTP, unsupported and duplicate add-ons skipped');
             equal(f.events.length, 0, 'nothing is persisted before sign-in finishes');
             return source.inspectAccount({}, f.host);
         }).then(result => {
@@ -199,6 +204,9 @@ function signIn() {
                 'account order with the transport query kept');
             equal(configuration.approvedOrigins, [cinemeta, streams, catalogues, companion], 'add-on and companion hosts trusted');
             equal(configuration.mediaOrigins, [], 'no media host is trusted by signing in');
+            equal(configuration.skipped, skippedAddons, 'each skipped add-on is kept with its reason');
+            equal(f.logs.filter(entry => entry.message === 'Stremio add-on skipped').map(entry => entry.fields),
+                skippedAddons.map(entry => ({ addon: entry.name, code: entry.reason })), 'skipped add-ons logged by name and code');
             equal(configuration.addons[0].manifest, { id: 'com.linvo.cinemeta', name: 'Cinemeta', types: ['movie', 'series'],
                 resources: ['catalog', 'meta'], catalogs: [{ type: 'movie', id: 'top', name: 'Popular', extraSupported: ['genre', 'search', 'skip'] },
                     { type: 'series', id: 'top', name: 'Popular', extraSupported: ['skip'] }], idPrefixes: ['tt'] },
@@ -266,6 +274,8 @@ function refreshAndPermissions() {
         rows = source.libraries({}).items.map(entry => entry.id);
         equal(f.requests.filter(entry => entry.url === api + 'addonCollectionGet').length, 1, 'collection refreshed on start');
         equal(f.events.length, 0, 'unchanged collection writes nothing');
+        equal([source.configuration().skipped, source.configuration().skippedAddons], [5, skippedAddons.map(entry =>
+            ({ name: entry.name, reason: entry.reason }))], 'the account screen names each skipped add-on and why');
         f.collection = [collection[0], collection[5], { transportUrl: fresh + '/manifest.json', manifest: Object.assign({}, streamManifest,
             { id: 'fresh', name: 'Fresh' }) }];
         return source.refreshAccount({}, f.host);
@@ -526,8 +536,161 @@ function manualUnchanged() {
     }).then(() => rejects(() => source.validateUrls({ addons: [cataloguesUrl] }), 'invalid_manifest_url'));
 }
 
+
+// The real ecosystem: official add-ons and popular public ones, as their manifests are published.
+function realCollection() {
+    const f = fixture();
+    f.collection = copy(real.collection);
+    const source = createSource({}, f.host);
+    return source.signIn({ email: email, password: password }, f.host).then(result => {
+        equal([result.addons, result.skipped], [12, 3], 'every usable public add-on is kept');
+        return source.finishSignIn({}, f.host);
+    }).then(() => {
+        const configuration = f.events.find(event => event.type === 'configuration').payload;
+        equal(configuration.addons.map(addon => addon.manifest.name), ['Cinemeta', 'OpenSubtitles v3', 'WatchHub', 'YouTube',
+            'Public Domain Movies', 'Torrentio', 'Torrentio RD', 'Comet | ElfHosted', 'MediaFusion | ElfHosted', 'The Movie Database Addon',
+            'Anime Kitsu', 'Streaming Catalogs'], 'usable add-ons in account order');
+        equal(configuration.skipped, [{ name: 'Local Files (without catalog support)', reason: 'local_files', streams: true },
+            { name: 'OpenSubtitles', reason: 'legacy_addon', streams: false },
+            { name: 'AIOStreams | ElfHosted', reason: 'unsupported_addon_resources', streams: false }],
+        'Local Files, the legacy OpenSubtitles and an unconfigured AIOStreams are skipped with their reasons');
+        check(nodes(configuration) < 5000 && JSON.stringify(configuration).length * 2 < 256 * 1024, 'configuration stays within Spool event bounds');
+        const rows = createSource(configuration, f.host).libraries({}).items.map(entry => entry.title);
+        check(rows.includes('RealDebrid · Other'), 'a catalogue without a "catalog" resource is a Home row, as in Stremio');
+        equal(rows.filter(title => /^Cinemeta|^Featured/.test(title)), ['Cinemeta · Popular · Movies', 'Cinemeta · Popular · Series',
+            'Featured · Movies', 'Featured · Series'], 'Cinemeta rows that need no genre or video list');
+    });
+}
+
+// An add-on that keeps configurationRequired at its configured address works in Stremio, so it works here.
+function installedConfiguration() {
+    const f = fixture();
+    const kept = copy(real.torrentioDebrid);
+    kept.manifest.behaviorHints.configurationRequired = true;
+    f.collection = [copy(real.cinemeta), kept];
+    const source = createSource({}, f.host);
+    return source.signIn({ email: email, password: password }, f.host).then(result => {
+        equal([result.addons, result.skipped], [2, 0], 'an installed add-on is used whatever its configuration hint says');
+    });
+}
+
+// What the stream list says when nothing can play: no stream add-on, skipped or waiting ones, or nothing found.
+function streamFeedback() {
+    const f = fixture(), http = f.host.http;
+    let found = [];
+    f.host.http = (url, request) => url.startsWith('https://torrentio.strem.fun/') || url.startsWith('https://watchhub.strem.io/')
+        ? Promise.resolve(reply({ streams: found })) : http(url, request);
+    const defaults = [copy(real.cinemeta), copy(real.local), copy(real.opensubtitlesLegacy), copy(real.opensubtitlesV3)];
+    function account(collection, approved) {
+        f.collection = collection;
+        const source = createSource(Object.assign(copy(signedIn), { addons: [], skipped: [], approvedOrigins: approved }), f.host);
+        return flush().then(() => source.refreshAccount({}, f.host)).then(() => source);
+    }
+    const rows = result => result.items.map(row => [row.title, row.kind, row.disabled, row.reason]);
+    return account([copy(real.cinemeta), copy(real.opensubtitlesV3)], ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io'])
+        .then(source => rejects(() => source.streams({ itemId: film }, f.host), 'no_stream_addons'))
+        .then(() => account(defaults, ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']))
+        .then(source => source.streams({ itemId: film }, f.host)).then(result => {
+            equal(rows(result), [['Local Files (without catalog support)', 'Add-on', true, 'local_files']],
+                'a default account lists its skipped stream add-on and why');
+            return account(defaults.concat(copy(real.torrentio)), ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']);
+        }).then(source => source.streams({ itemId: film }, f.host)).then(result => {
+            equal(rows(result), [['Torrentio', 'Add-on', true, 'addon_permission_required'],
+                ['Local Files (without catalog support)', 'Add-on', true, 'local_files']], 'a stream add-on awaiting permission says so');
+            return account([copy(real.cinemeta), copy(real.torrentio)], ['https://v3-cinemeta.strem.io', 'https://torrentio.strem.fun']);
+        }).then(source => {
+            found = [];
+            return rejects(() => source.streams({ itemId: film }, f.host), 'nothing_to_play').then(() => {
+                found = [{ name: 'Torrentio\n1080p', title: 'Film.1080p.mkv', infoHash: '0123456789abcdef0123456789abcdef01234567', fileIdx: 0 }];
+                return source.streams({ itemId: film }, f.host);
+            });
+        }).then(result => {
+            equal(rows(result), [['Torrentio\n1080p', 'Torrent', true, 'streaming_server_required']],
+                'torrents without a server stay listed, disabled, with why');
+            return account([copy(real.watchhub)], ['https://watchhub.strem.io']);
+        }).then(source => {
+            found = [{ name: 'Debrid', url: 'https://watchhub.strem.io/resolve/film.mkv' }];
+            return source.streams({ itemId: film }, f.host);
+        }).then(result => {
+            equal(rows(result), [['Debrid', 'HTTP', false, '']], 'an HTTP (debrid) stream is playable and shows no notices');
+        });
+}
+
+// Home asks for every row at once and again on refreshes; a row is fetched once a while, not each time.
+function homeRowsAndLibrary() {
+    const f = fixture(), http = f.host.http;
+    let failing = false;
+    f.host.http = (url, request) => failing && url.startsWith(catalogues) ? Promise.resolve(reply({}, 500)) : http(url, request);
+    f.library.push({ _id: 'tt010', name: 'Watched Temporary', type: 'movie', posterShape: 'poster', removed: false, temp: true,
+        _ctime: '2026-01-06T00:00:00Z', _mtime: '2026-03-02T00:00:00Z', behaviorHints: hints, state: state({ timesWatched: 1 }) },
+    { _id: 'tv1', name: 'Live Channel', type: 'tv', posterShape: 'square', removed: false, temp: false, _mtime: '2026-03-10T00:00:00Z',
+        behaviorHints: hints, state: state({ timeOffset: 5000, lastWatched: '2026-03-10T00:00:00Z' }) });
+    let source, row;
+    const catalogueRequests = () => f.requests.filter(entry => entry.url.startsWith(catalogues)).length;
+    return live(f).then(value => {
+        source = value;
+        row = source.libraries({}).items.find(entry => entry.title === 'Keyed · Popular · Movies').id;
+        return Promise.all([source.latest({ parentId: row, limit: 20 }, f.host), source.latest({ parentId: row, limit: 120 }, f.host)]);
+    }).then(results => {
+        equal(results.map(result => result.items.map(entry => entry.title)), [['Keyed Film'], ['Keyed Film']], 'both Home requests answered');
+        equal(catalogueRequests(), 1, 'concurrent Home requests for a row share one add-on request');
+        return source.latest({ parentId: row, limit: 20 }, f.host);
+    }).then(() => {
+        equal(catalogueRequests(), 1, 'a Home refresh reuses the recent catalogue');
+        return source.browse({ parentId: row, limit: 20 }, f.host);
+    }).then(() => {
+        equal(catalogueRequests(), 2, 'browsing a catalogue still asks the add-on');
+        return source.browse({ parentId: libraryId, limit: 20, sortBy: 'SortName', sortOrder: 'Ascending' }, f.host);
+    }).then(result => {
+        check(result.items.some(entry => entry.title === 'Watched Temporary' && entry.favorite), 'a watched temporary entry is in the library, as in Stremio');
+        return source.resume({ limit: 10 }, f.host);
+    }).then(result => {
+        check(!result.items.some(entry => entry.title === 'Live Channel'), 'live entries never join Continue Watching');
+        failing = true;
+        source = createSource(copy(signedIn), f.host);
+        return rejects(() => source.latest({ parentId: row, limit: 20 }, f.host), 'http_500');
+    }).then(() => {
+        equal(f.logs.filter(entry => entry.message === 'Stremio operation failed').map(entry => entry.fields).pop(),
+            { operation: 'latest', code: 'http_500', addon: 'Keyed' }, 'a failing Home row names its operation, add-on and code');
+    });
+}
+
+// Past Spool's response bound the library loads in parts, newest first, instead of failing.
+function libraryInParts() {
+    const f = fixture(), http = f.host.http;
+    const many = Array.from({ length: 1100 }, (_, index) => ({ _id: 'tt9' + String(index).padStart(5, '0'), name: 'Film ' + index, type: 'movie',
+        posterShape: 'poster', removed: false, temp: false, _ctime: '2026-01-01T00:00:00Z', _mtime: '2026-01-01T00:00:00Z',
+        behaviorHints: hints, state: state({}) }));
+    f.library = many;
+    const parts = [];
+    f.host.http = (url, request) => {
+        if (url === api + 'datastoreGet' && JSON.parse(request.body).all) {
+            f.requests.push({ url: url, request: request });
+            return Promise.reject(new Error('response_limit'));
+        }
+        if (url === api + 'datastoreMeta') {
+            f.requests.push({ url: url, request: request });
+            const body = JSON.parse(request.body);
+            equal([body.authKey, body.collection], [authKey, 'libraryItem'], 'meta request shape');
+            return Promise.resolve(reply({ result: many.map((entry, index) => [entry._id, 1700000000000 + index]).concat([['..', 1], null]) }));
+        }
+        if (url === api + 'datastoreGet') {
+            const body = JSON.parse(request.body);
+            parts.push(body.ids.length);
+            return Promise.resolve(reply({ result: many.filter(entry => body.ids.includes(entry._id)) }));
+        }
+        return http(url, request);
+    };
+    return live(f).then(source => source.browse({ parentId: libraryId, limit: 5, sortBy: 'DateCreated', sortOrder: 'Descending' }, f.host)
+        .then(result => {
+            equal(parts, [500, 500, 100], 'the library is read a few hundred entries at a time');
+            equal(result.items.length, 5, 'a large library still lists');
+            return source.filterOptions({ parentId: libraryId }, f.host);
+        })).then(options => equal(options.itemTypes, [{ label: 'Movies', value: 'Movie' }], 'and filters'));
+}
+
 export function runAccountContract() {
     return sequence([signIn, inspectionBounds, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
-        accountServer, manualUnchanged],
+        accountServer, manualUnchanged, realCollection, installedConfiguration, streamFeedback, homeRowsAndLibrary, libraryInParts],
         run => run());
 }

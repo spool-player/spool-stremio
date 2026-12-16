@@ -9,10 +9,11 @@ const hostErrors = new Set(['network_error', 'request_timeout', 'operation_timeo
 // Stremio account mode. api.strem.io is a manifest origin, so sign-in needs no grant.
 const api = 'https://api.strem.io/api/';
 const libraryId = 'library';
-const accountAddonLimit = 32, catalogueLimit = 96, companionLimit = 16, artworkOriginLimit = 16, libraryLimit = 10000;
+const accountAddonLimit = 32, catalogueLimit = 96, addonCatalogueLimit = 32, companionLimit = 16, artworkOriginLimit = 16, libraryLimit = 10000;
+const libraryPart = 500;
 // Spool drops configuration events above 5000 nodes or 256 KiB; leave room for the other keys.
 const addonNodes = 4000, addonBytes = 192 * 1024;
-const ticksPerMs = 10000, progressWriteMs = 60000, libraryTtlMs = 30000;
+const ticksPerMs = 10000, progressWriteMs = 60000, libraryTtlMs = 30000, catalogueTtlMs = 300000;
 // Companion probing stops well inside Spool's 15 s operation deadline.
 const inspectMs = 8000;
 const typeLabels = { movie: 'Movies', series: 'Series', channel: 'Channels', tv: 'TV' };
@@ -153,36 +154,34 @@ function catalogFingerprint(rows) {
     for (let index = 0; index < ids.length; ++index) hash = (Math.imul(hash, 31) + ids.charCodeAt(index)) >>> 0;
     return hash;
 }
+// stremio-core's is_resource_supported: a resource object names its own types (none means none) and
+// replaces the manifest's ID prefixes; an empty prefix list accepts every ID.
+function prefixed(prefixes, id) { return !prefixes || !prefixes.length || prefixes.some(prefix => id.startsWith(prefix)); }
 function supports(addon, resource, type, id) {
-    return addon.manifest.resources.some(entry => {
-        if (typeof entry === 'string') return entry === resource && addon.manifest.types.indexOf(type) >= 0
-            && (!addon.manifest.idPrefixes || addon.manifest.idPrefixes.some(prefix => id.startsWith(prefix)));
-        return entry && entry.name === resource && (!entry.types || entry.types.indexOf(type) >= 0)
-            && (!entry.idPrefixes || entry.idPrefixes.some(prefix => id.startsWith(prefix)));
-    });
-}
-function catalogResource(manifest, catalog) {
-    return manifest.resources.some(entry => entry === 'catalog' || entry.name === 'catalog'
-        && (!entry.types || entry.types.includes(catalog.type)));
+    return addon.manifest.resources.some(entry => typeof entry === 'string'
+        ? entry === resource && addon.manifest.types.includes(type) && prefixed(addon.manifest.idPrefixes, id)
+        : entry.name === resource && !!entry.types && entry.types.includes(type) && prefixed(entry.idPrefixes, id));
 }
 function extras(catalog) {
-    if (catalog.extra !== undefined) return catalog.extra.map(extra => typeof extra === 'string' ? { name: extra } : extra);
-    const required = catalog.extraRequired || [];
-    return Array.from(new Set((catalog.extraSupported || []).concat(required))).map(name => ({ name: name, isRequired: required.includes(name) }));
+    if (Array.isArray(catalog.extra)) return catalog.extra.map(extra => typeof extra === 'string' ? { name: extra } : extra);
+    const required = strings(catalog.extraRequired) ? catalog.extraRequired : [];
+    return Array.from(new Set((strings(catalog.extraSupported) ? catalog.extraSupported : []).concat(required)))
+        .map(name => ({ name: name, isRequired: required.includes(name) }));
 }
-function validateManifest(manifest) {
+// Strict where stremio-core's parser is (a malformed resource or catalogue fails the manifest), lenient
+// where it is not: any number of catalogues, and a repeated catalogue ID keeps its first entry.
+function validateManifest(manifest, installed) {
     if (!object(manifest) || !words(manifest.id) || !words(manifest.name) || !Array.isArray(manifest.resources)
         || !strings(manifest.types) || manifest.catalogs !== undefined && !Array.isArray(manifest.catalogs)
-        || (manifest.catalogs || []).length > 32 || manifest.idPrefixes !== undefined && !strings(manifest.idPrefixes)
-        || manifest.behaviorHints !== undefined && !object(manifest.behaviorHints)) fail('invalid_manifest');
+        || manifest.idPrefixes !== undefined && !strings(manifest.idPrefixes)
+        || manifest.behaviorHints !== undefined && manifest.behaviorHints !== null && !object(manifest.behaviorHints)) fail('invalid_manifest');
     if (manifest.resources.some(entry => !words(entry) && (!object(entry) || !words(entry.name)
         || entry.types !== undefined && !strings(entry.types)
         || entry.idPrefixes !== undefined && !strings(entry.idPrefixes)))) fail('invalid_manifest');
-    if (manifest.behaviorHints && manifest.behaviorHints.configurationRequired) fail('addon_configuration_required');
-    if (!manifest.resources.some(entry => ['catalog', 'meta', 'stream', 'subtitles'].includes(typeof entry === 'string' ? entry : entry.name)))
-        fail('unsupported_addon_resources');
+    // Stremio refuses to install such an add-on but uses one an account already has, as its stored manifest says.
+    if (!installed && manifest.behaviorHints && manifest.behaviorHints.configurationRequired) fail('addon_configuration_required');
     const seen = new Set();
-    (manifest.catalogs || []).forEach(catalog => {
+    const catalogs = (manifest.catalogs || []).filter(catalog => {
         if (!object(catalog) || !identifier(catalog.type) || !identifier(catalog.id)
             || catalog.extra !== undefined && !Array.isArray(catalog.extra)
             || catalog.extraSupported !== undefined && !strings(catalog.extraSupported)
@@ -190,10 +189,14 @@ function validateManifest(manifest) {
             || extras(catalog).some(extra => !object(extra) || !words(extra.name)
                 || extra.isRequired !== undefined && typeof extra.isRequired !== 'boolean')) fail('invalid_manifest');
         const id = key([catalog.type, catalog.id]);
-        if (seen.has(id)) fail('invalid_manifest');
+        if (seen.has(id)) return false;
         seen.add(id);
+        return true;
     });
-    return manifest;
+    // Catalogues need no "catalog" resource: stremio-core plans catalogue requests from the list alone.
+    if (!catalogs.length && !manifest.resources.some(entry => ['meta', 'stream', 'subtitles'].includes(typeof entry === 'string' ? entry : entry.name)))
+        fail('unsupported_addon_resources');
+    return Object.assign({}, manifest, { catalogs: catalogs });
 }
 // Persist only what requests use: option lists, artwork and descriptions can push a configuration
 // event past Spool's bounds, which then drops it. Uncallable catalogues are left out.
@@ -202,8 +205,8 @@ function compactManifest(manifest) {
         .includes(typeof entry === 'string' ? entry : entry.name)).map(entry => typeof entry === 'string' ? entry
         : Object.assign({ name: entry.name }, entry.types ? { types: entry.types } : {}, entry.idPrefixes ? { idPrefixes: entry.idPrefixes } : {}));
     const result = { id: manifest.id, name: manifest.name, types: manifest.types, resources: resources,
-        catalogs: (manifest.catalogs || []).filter(catalog => catalogResource(manifest, catalog)
-            && extras(catalog).every(extra => !extra.isRequired || extra.name === 'skip' || extra.name === 'search')).map(catalog => {
+        catalogs: manifest.catalogs.filter(catalog => extras(catalog).every(extra => !extra.isRequired || extra.name === 'skip'
+            || extra.name === 'search')).slice(0, addonCatalogueLimit).map(catalog => {
             const fields = extras(catalog), entry = { type: catalog.type, id: catalog.id };
             const required = fields.filter(extra => extra.isRequired).map(extra => extra.name);
             if (words(catalog.name)) entry.name = catalog.name;
@@ -308,9 +311,12 @@ function streamHeaders(hints) {
     return headers;
 }
 function log(host, level, message, fields) { host.log(level, message, fields); }
+function errorCode(error) {
+    const message = error && error.message;
+    return typeof message === 'string' && /^[a-z0-9_]{1,64}$/.test(message) ? message : 'script_error';
+}
 function firstCatalog(manifest) {
-    return (manifest.catalogs || []).find(entry => catalogResource(manifest, entry)
-        && !extras(entry).some(extra => extra.isRequired && extra.name !== 'skip'));
+    return (manifest.catalogs || []).find(entry => !extras(entry).some(extra => extra.isRequired && extra.name !== 'skip'));
 }
 function catalogProbe(addon, catalog) {
     return endpoint(addon, 'catalog', catalog.type, catalog.id, extras(catalog).some(extra => extra.name === 'skip') ? 'skip=0' : '');
@@ -352,35 +358,81 @@ function apiCall(host, method, body) {
         return payload.result;
     });
 }
+// Why an account add-on is not used, as a code the settings screen explains. Never its URL: it can hold keys.
+const skipReasons = ['local_files', 'legacy_addon', 'addon_configuration_required', 'https_required', 'invalid_url',
+    'unsupported_addon_resources', 'invalid_manifest', 'duplicate_addon', 'addon_limit'];
+const skippedLimit = 32;
+function addonName(manifest) {
+    const name = object(manifest) && words(manifest.name) ? manifest.name.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() : '';
+    return name ? name.slice(0, 64) : 'Unnamed add-on';
+}
+function resourceNames(manifest) {
+    return object(manifest) && Array.isArray(manifest.resources)
+        ? manifest.resources.map(entry => object(entry) ? entry.name : entry).filter(words) : [];
+}
+function skippedEntry(manifest, reason) {
+    return { name: addonName(manifest), reason: skipReasons.includes(reason) ? reason : 'invalid_manifest',
+        streams: resourceNames(manifest).includes('stream') };
+}
+function skippedList(values) {
+    return Array.isArray(values) ? values.filter(entry => object(entry) && words(entry.name) && skipReasons.includes(entry.reason))
+        .slice(0, skippedLimit).map(entry => ({ name: entry.name.slice(0, 64), reason: entry.reason, streams: entry.streams === true })) : [];
+}
+function transportUrl(value) {
+    if (typeof value === 'string' && /^https?:\/\/[^?#]*\/stremio\/v1\/?(?:[?#].*)?$/i.test(value.trim())) fail('legacy_addon');
+    try { return accountManifestUrl(value); } catch (error) {
+        fail(error.message === 'https_required' ? 'https_required' : 'invalid_url');
+    }
+}
 // The account's add-ons in its order, minus those Spool cannot use, bounded to fit a configuration event.
+// Every usable add-on is kept before any catalogue, so catalogue-heavy add-ons never crowd out streams.
 function collectionAddons(result) {
     if (!object(result) || !Array.isArray(result.addons)) fail('invalid_response');
-    const addons = [], seen = new Set(), size = { nodes: 0, bytes: 0 };
-    let skipped = 0, catalogues = 0;
+    const usable = [], skipped = [], seen = new Set();
     result.addons.forEach(descriptor => {
-        let addon;
+        const manifest = object(descriptor) ? descriptor.manifest : undefined;
         try {
-            if (!object(descriptor) || !object(descriptor.manifest) || descriptor.manifest.id === 'org.stremio.local') fail('unusable');
-            const url = accountManifestUrl(descriptor.transportUrl);
-            if (seen.has(url) || /\/local-addon\/manifest\.json$/.test(parseUrl(url).path)) fail('unusable');
-            addon = { url: url, manifest: compactManifest(validateManifest(descriptor.manifest)) };
-        } catch (_) {
-            ++skipped;
-            return;
+            if (!object(manifest)) fail('invalid_manifest');
+            if (manifest.id === 'org.stremio.local') fail('local_files');
+            const url = transportUrl(descriptor.transportUrl);
+            if (/\/local-addon\/manifest\.json$/.test(parseUrl(url).path)) fail('local_files');
+            if (seen.has(url)) fail('duplicate_addon');
+            usable.push({ url: url, manifest: compactManifest(validateManifest(manifest, true)) });
+            seen.add(url);
+        } catch (error) {
+            skipped.push(skippedEntry(manifest, error.message));
         }
-        addon.manifest.catalogs = addon.manifest.catalogs.slice(0, Math.max(0, catalogueLimit - catalogues));
+    });
+    const addons = [], catalogs = [];
+    let size = { nodes: 0, bytes: 0 };
+    usable.forEach(addon => {
+        const entries = addon.manifest.catalogs;
+        addon.manifest.catalogs = [];
         const total = measure(addon, { nodes: size.nodes, bytes: size.bytes });
         if (addons.length >= accountAddonLimit || total.nodes > addonNodes || total.bytes > addonBytes) {
-            ++skipped;
+            skipped.push(skippedEntry(addon.manifest, 'addon_limit'));
             return;
         }
-        seen.add(addon.url);
-        catalogues += addon.manifest.catalogs.length;
-        size.nodes = total.nodes;
-        size.bytes = total.bytes;
+        size = total;
         addons.push(addon);
+        catalogs.push(entries);
     });
-    return { addons: addons, skipped: skipped };
+    let count = 0, dropped = 0;
+    addons.forEach((addon, index) => catalogs[index].forEach(catalog => {
+        const total = measure(catalog, { nodes: size.nodes, bytes: size.bytes });
+        if (count >= catalogueLimit || total.nodes > addonNodes || total.bytes > addonBytes) {
+            ++dropped;
+            return;
+        }
+        size = total;
+        ++count;
+        addon.manifest.catalogs.push(catalog);
+    }));
+    return { addons: addons, skipped: skipped.slice(0, skippedLimit), droppedCatalogs: dropped };
+}
+function logSkipped(host, found) {
+    found.skipped.forEach(entry => log(host, 'info', 'Stremio add-on skipped', { addon: entry.name, code: entry.reason }));
+    if (found.droppedCatalogs) log(host, 'info', 'Stremio catalogues over the limit left out', { count: found.droppedCatalogs });
 }
 // Home rows show library titles verbatim, so each names its type unless the catalogue already does.
 function catalogTitle(catalog) {
@@ -410,6 +462,9 @@ function libraryRecord(value) {
     return object(value) && identifier(value._id) && value._id.length <= 512 && identifier(value.type) && value.type.length <= 64
         && typeof value.name === 'string' && object(value.state) ? value : undefined;
 }
+// stremio-core's library is every entry not removed (a watched temporary entry stays); live entries
+// never join Continue Watching.
+function live(record) { return record.type === 'tv' || object(record.behaviorHints) && record.behaviorHints.isLive === true; }
 function watched(record) { return milliseconds(record.state.timesWatched) > 0 || milliseconds(record.state.flaggedWatched) > 0; }
 function itemTypes(value) {
     if (typeof value === 'string') return value.split(',').map(entry => entry.trim()).filter(entry => entry);
@@ -442,7 +497,7 @@ export function createSource(configuration, sourceHost) {
             try {
                 const url = saved ? accountManifestUrl(addon.url) : manifestUrl(addon.url);
                 if (!result.some(entry => entry.url === url))
-                    result.push({ url: url, manifest: compactManifest(validateManifest(addon.manifest)) });
+                    result.push({ url: url, manifest: compactManifest(validateManifest(addon.manifest, !!saved)) });
             } catch (_) { }
         });
         return result;
@@ -460,8 +515,8 @@ export function createSource(configuration, sourceHost) {
         account: draft ? null : saved, pendingAddons: saved ? addonList(stored.pendingAddons) : [],
         mediaOrigins: saved ? originList(stored.mediaOrigins) : [],
         artworkOrigins: saved ? originList(stored.artworkOrigins, artworkOriginLimit) : [],
-        skipped: saved && Number.isSafeInteger(stored.skipped) && stored.skipped >= 0 ? stored.skipped : 0 };
-    const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map();
+        skipped: saved ? skippedList(stored.skipped) : [] };
+    const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map(), catalogues = new Map();
     const writes = new Map(), reports = new Map();
     let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false;
     let library = { account: null, items: undefined, fetched: 0, pending: undefined };
@@ -487,10 +542,11 @@ export function createSource(configuration, sourceHost) {
             return response;
         });
     }
-    function cached(cache, id, host, load, refresh) {
+    function cached(cache, id, host, load, refresh, maxAge) {
         const previous = cache.get(id);
         if (previous && previous.pending && Date.now() - previous.started < 15000) return previous.pending;
-        if (previous && previous.value !== undefined && !refresh) return Promise.resolve(previous.value);
+        if (previous && previous.value !== undefined && !refresh && (!maxAge || Date.now() - previous.loaded < maxAge))
+            return Promise.resolve(previous.value);
         const snapshot = config;
         const entry = { value: previous && previous.value, started: Date.now() };
         // Shared requests must outlive any one waiting operation's cancellation.
@@ -501,6 +557,7 @@ export function createSource(configuration, sourceHost) {
         }).then(value => {
             current(snapshot);
             entry.value = value;
+            entry.loaded = Date.now();
             entry.pending = undefined;
             return value;
         }, error => {
@@ -558,7 +615,6 @@ export function createSource(configuration, sourceHost) {
     function catalogs(search) {
         const rows = [];
         config.addons.forEach(addon => (addon.manifest.catalogs || []).forEach(catalog => {
-            if (!catalogResource(addon.manifest, catalog)) return;
             const fields = extras(catalog);
             const required = fields.filter(extra => extra.isRequired && extra.name !== 'skip');
             if (search ? fields.some(extra => extra.name === 'search') && required.every(extra => extra.name === 'search') : !required.length)
@@ -584,7 +640,7 @@ export function createSource(configuration, sourceHost) {
         const twins = config.addons.slice(0, index).filter(addon => addon.manifest.id === row.addon.manifest.id).length;
         return key([row.addon.manifest.id + (twins ? '#' + twins : ''), row.catalog.type, row.catalog.id]);
     }
-    function catalogPage(args, host, search) {
+    function catalogPage(args, host, search, reuse) {
         const snapshot = config;
         const all = catalogs(search);
         const selected = args.parentId ? all.filter(row => catalogId(row) === args.parentId) : all;
@@ -606,9 +662,19 @@ export function createSource(configuration, sourceHost) {
             try { extra.push('search=' + encodeURIComponent(args.query)); } catch (_) { fail('invalid_search'); }
         }
         if (row.skip) extra.push('skip=' + offset);
-        return addonJson(host, row.addon, 'catalog', row.catalog.type, row.catalog.id, extra.join('&'), snapshot).then(response => {
-            if (!Array.isArray(response.metas)) fail('invalid_catalog');
-            const rows = row.skip ? response.metas : response.metas.slice(offset);
+        const extraText = extra.join('&');
+        function load(network, state) {
+            return addonJson(network, row.addon, 'catalog', row.catalog.type, row.catalog.id, extraText, state).then(response => {
+                if (response.metas === null) return [];
+                if (!Array.isArray(response.metas)) fail('invalid_catalog');
+                return response.metas;
+            });
+        }
+        // Home asks for every row at once and again on each refresh; one request serves them all for a while.
+        const page = !reuse ? load(host, snapshot)
+            : cached(catalogues, endpoint(row.addon, 'catalog', row.catalog.type, row.catalog.id, extraText), host, load, false, catalogueTtlMs);
+        return page.then(metas => {
+            const rows = row.skip ? metas : metas.slice(offset);
             const fingerprint = row.skip && rows.length ? catalogFingerprint(rows) : undefined;
             // An add-on that ignores skip would otherwise keep the catalogue open indefinitely.
             const repeated = fingerprint !== undefined && fingerprint === previous;
@@ -623,6 +689,13 @@ export function createSource(configuration, sourceHost) {
             const next = more ? row.skip ? [index, end, fingerprint] : [index, end] : [index + 1, 0];
             const exhausted = next[0] >= selected.length;
             return { items: items, exhausted: exhausted, cursor: exhausted ? null : JSON.stringify(next) };
+        }, error => {
+            error.addon = row.addon.manifest.name;
+            // Search spans every catalogue: one failing add-on costs its own results only.
+            if (!search || args.parentId || cancelled(error) || error.message === 'configuration_changed') throw error;
+            log(host, 'warn', 'Stremio catalogue skipped', { addon: error.addon, code: error.message });
+            const exhausted = index + 1 >= selected.length;
+            return { items: [], exhausted: exhausted, cursor: exhausted ? null : JSON.stringify([index + 1, 0]) };
         });
     }
     function meta(args, host) {
@@ -688,20 +761,22 @@ export function createSource(configuration, sourceHost) {
             let chain = Promise.resolve();
             candidates.forEach((addon, addonIndex) => {
                 chain = chain.then(() => addonJson(network, addon, 'stream', parts[0], parts[1], '', snapshot)).then(response => {
-                    if (!Array.isArray(response.streams)) fail('invalid_streams');
-                    response.streams.forEach((stream, index) => {
+                    if (response.streams !== null && !Array.isArray(response.streams)) fail('invalid_streams');
+                    (response.streams || []).forEach((stream, index) => {
                         if (!object(stream) || !Object.keys(stream).length) return;
                         const identity = key([addonIndex, stream]);
                         if (seen.has(identity)) return;
                         seen.add(identity);
                         const torrent = !stream.url && typeof stream.infoHash === 'string' && infoHash.test(stream.infoHash);
                         let direct, headers, reason = '';
-                        try { direct = parseUrl(stream.url); } catch (_) { }
+                        try { direct = parseUrl(stream.url); } catch (error) {
+                            if (error.message === 'https_required') reason = 'https_required';
+                        }
                         if (direct) {
                             try { headers = streamHeaders(object(stream.behaviorHints) ? stream.behaviorHints : {}); }
                             catch (error) { reason = error.message; }
                         } else if (torrent && !snapshot.server) reason = 'streaming_server_required';
-                        else if (!torrent) reason = 'unsupported_stream';
+                        else if (!torrent && !reason) reason = 'unsupported_stream';
                         rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity,
                             title: words(stream.name) || words(stream.title) || 'Stream ' + (index + 1),
                             detail: words(stream.description) || words(stream.title) || '', addon: addon.manifest.name,
@@ -717,12 +792,28 @@ export function createSource(configuration, sourceHost) {
             return chain.then(() => {
                 if (!rows.length && errors.length) fail(errors[0]);
                 log(network, 'debug', 'Loaded stream choices', { count: rows.length, failedAddons: errors.length });
+                // With nothing playable, the stream add-ons Spool could not use say why, as entries of their own.
+                if (rows.some(row => !row.disabled)) return rows;
+                streamNotices(snapshot, parts[0], parts[1]).forEach(notice => {
+                    const identity = key(['notice', notice.name, notice.reason]);
+                    if (seen.has(identity)) return;
+                    seen.add(identity);
+                    rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity, title: notice.name, detail: '',
+                        addon: '', kind: 'Add-on', disabled: true, reason: notice.reason });
+                });
+                if (!rows.length) {
+                    log(network, 'info', 'No stream choices', { code: candidates.length ? 'nothing_to_play' : 'no_stream_addons' });
+                    fail(candidates.length ? 'nothing_to_play' : 'no_stream_addons');
+                }
                 return rows;
             });
-        }, refresh).then(rows => {
-            if (!rows.length) fail('nothing_to_play');
-            return rows;
-        });
+        }, refresh);
+    }
+    // Stream add-ons of the account that Spool skipped or that wait for a connection grant.
+    function streamNotices(snapshot, type, id) {
+        return snapshot.pendingAddons.filter(addon => supports(addon, 'stream', type, id))
+            .map(addon => ({ name: addon.manifest.name, reason: 'addon_permission_required' }))
+            .concat(snapshot.skipped.filter(entry => entry.streams).map(entry => ({ name: entry.name, reason: entry.reason })));
     }
     function chosen(args, host) {
         return streamList(args, host).then(rows => {
@@ -838,7 +929,17 @@ export function createSource(configuration, sourceHost) {
                 return request(host, result.url, { method: 'HEAD', headers: result.headers,
                     responseHeaders: ['content-type', 'content-length'] }).then(response => {
                     current(snapshot);
-                    if (isRedirect(response.status)) fail('redirect_not_allowed');
+                    // Debrid and other resolver links answer with a redirect to their CDN. The player follows it
+                    // from the consented address; Spool's downloader cannot, and nothing here contacts the target.
+                    if (isRedirect(response.status)) {
+                        if (download) fail('redirect_not_allowed');
+                        redirectUrl(result.url, response.location);
+                        return subtitles(args, choice, result.origin, host, snapshot).then(tracks => {
+                            current(snapshot);
+                            return { url: result.url, headers: result.headers, container: result.container, streams: tracks,
+                                variantId: result.variantId, playMethod: 'DirectPlay' };
+                        });
+                    }
                     if (response.status === 405 || response.status === 501) fail('media_head_unsupported');
                     successful(response);
                     if (response.status === 204 || response.status === 205) fail('media_empty');
@@ -869,6 +970,7 @@ export function createSource(configuration, sourceHost) {
         });
     }
     function reset() {
+        catalogues.clear();
         streams.clear();
         torrents.clear();
         torrentCreates.clear();
@@ -880,6 +982,15 @@ export function createSource(configuration, sourceHost) {
         sourceHost.emit('changed', {});
     }
     function network(host) { return sourceHost.http ? sourceHost : host; }
+    // Library and Home operations name their failure in the log, so a phone log says which and why.
+    function reported(operation, run) {
+        return (args, host) => Promise.resolve().then(() => run(args, host)).catch(error => {
+            if (cancelled(error) || error.message === 'unsupported_operation') throw error;
+            log(host || sourceHost, 'warn', 'Stremio operation failed', defined({ operation: operation, code: errorCode(error) },
+                { addon: typeof error.addon === 'string' ? error.addon : undefined }));
+            throw error;
+        });
+    }
     function defined(target, values) {
         Object.keys(values).forEach(name => { if (values[name] !== undefined) target[name] = values[name]; });
         return target;
@@ -888,7 +999,8 @@ export function createSource(configuration, sourceHost) {
     function summary() {
         const describe = addon => ({ name: addon.manifest.name, origin: addonOrigin(addon) });
         return { mode: 'account', email: config.account.email, server: config.server, addons: config.addons.map(describe),
-            pending: config.pendingAddons.map(describe), connections: blocked.slice(), skipped: config.skipped };
+            pending: config.pendingAddons.map(describe), connections: blocked.slice(), skipped: config.skipped.length,
+            skippedAddons: config.skipped.map(entry => ({ name: entry.name, reason: entry.reason })) };
     }
     // Add-ons whose host this account has not granted wait as pending: only the host may grant it.
     function refresh(host) {
@@ -905,7 +1017,8 @@ export function createSource(configuration, sourceHost) {
                 config = Object.assign({}, snapshot, { addons: ready, pendingAddons: pending, skipped: found.skipped });
                 reset();
                 announce();
-                log(host, 'info', 'Stremio add-ons changed', { addons: ready.length, pending: pending.length, skipped: found.skipped });
+                log(host, 'info', 'Stremio add-ons changed', { addons: ready.length, pending: pending.length, skipped: found.skipped.length });
+                logSkipped(host, found);
                 return true;
             });
     }
@@ -917,7 +1030,11 @@ export function createSource(configuration, sourceHost) {
         if (state.pending) return state.pending;
         if (state.items && !fresh && Date.now() - state.fetched < libraryTtlMs) return Promise.resolve(state.items);
         state.pending = apiCall(network(host), 'datastoreGet', { authKey: session.authKey, collection: 'libraryItem', ids: [], all: true })
-            .then(result => {
+            .catch(error => {
+                if (error.message !== 'response_limit') throw error;
+                log(host, 'info', 'Stremio library loads in parts', { code: error.message });
+                return libraryInParts(network(host), session);
+            }).then(result => {
                 if (!Array.isArray(result)) fail('invalid_response');
                 const items = new Map();
                 result.slice(0, libraryLimit).forEach(value => {
@@ -933,10 +1050,28 @@ export function createSource(configuration, sourceHost) {
             });
         return state.pending;
     }
+    // A library past Spool's 8 MiB response bound: the newest entries by ID, a few hundred per request,
+    // which also keeps each parse well inside the script time budget.
+    function libraryInParts(host, session) {
+        return apiCall(host, 'datastoreMeta', { authKey: session.authKey, collection: 'libraryItem' }).then(meta => {
+            if (!Array.isArray(meta)) fail('invalid_response');
+            const ids = meta.filter(entry => Array.isArray(entry) && identifier(entry[0]) && entry[0].length <= 512)
+                .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0)).slice(0, libraryLimit).map(entry => entry[0]);
+            const parts = [];
+            for (let index = 0; index < ids.length; index += libraryPart)
+                parts.push({ index: parts.length, ids: ids.slice(index, index + libraryPart) });
+            const results = [];
+            return pool(parts, 2, part => apiCall(host, 'datastoreGet', { authKey: session.authKey, collection: 'libraryItem', ids: part.ids,
+                all: false }).then(result => {
+                if (!Array.isArray(result)) fail('invalid_response');
+                results[part.index] = result;
+            })).then(() => results.reduce((all, result) => all.concat(result), []));
+        });
+    }
     function libraryEntry(record) {
         const state = record.state;
         const result = defined({ id: key([record.type, record._id]), title: words(record.name) || record._id, type: seriesType(record.type),
-            favorite: !record.removed && !record.temp }, { posterTag: image(record.poster), runtimeTicks: ticks(state.duration),
+            favorite: !record.removed }, { posterTag: image(record.poster), runtimeTicks: ticks(state.duration),
             datePlayed: isoDate(state.lastWatched), dateCreated: isoDate(record._ctime) });
         // A series' position and watch count belong to its last episode, not the whole series.
         if (record.type !== 'series')
@@ -976,7 +1111,7 @@ export function createSource(configuration, sourceHost) {
             const direction = (args.sortOrder ? args.sortOrder === 'Descending' : !!field) ? -1 : 1;
             const rows = [];
             items.forEach(record => {
-                if (record.removed || record.temp || types.length && !types.includes(seriesType(record.type))
+                if (record.removed || types.length && !types.includes(seriesType(record.type))
                     || flags.includes('IsPlayed') && !watched(record) || flags.includes('IsUnplayed') && watched(record)
                     || flags.includes('IsResumable') && !milliseconds(record.state.timeOffset)) return;
                 rows.push({ record: record, value: field ? field(record) : 0, name: (words(record.name) || record._id).toLowerCase() });
@@ -996,7 +1131,7 @@ export function createSource(configuration, sourceHost) {
             const state = record.state, result = Object.assign({}, value);
             if (target.video) return state.video_id !== target.video ? result
                 : defined(result, { resumeTicks: ticks(state.timeOffset), played: milliseconds(state.flaggedWatched) > 0 || undefined });
-            result.favorite = !record.removed && !record.temp;
+            result.favorite = !record.removed;
             if (!result.runtimeTicks) defined(result, { runtimeTicks: ticks(state.duration) });
             if (record.type !== 'series') defined(result, { played: watched(record), playCount: milliseconds(state.timesWatched),
                 resumeTicks: ticks(state.timeOffset), datePlayed: isoDate(state.lastWatched) });
@@ -1104,9 +1239,9 @@ export function createSource(configuration, sourceHost) {
             const origins = [], addons = [], connections = [];
             let chain = Promise.resolve();
             setup.urls.forEach(url => { chain = chain.then(() => json(host, url, undefined, allowed).then(manifest => {
-                validateManifest(manifest);
-                addons.push({ name: manifest.name, resources: manifest.resources.map(entry => typeof entry === 'string' ? entry : entry.name) });
-                const catalog = firstCatalog(manifest);
+                const valid = validateManifest(manifest);
+                addons.push({ name: valid.name, resources: valid.resources.map(entry => typeof entry === 'string' ? entry : entry.name) });
+                const catalog = firstCatalog(valid);
                 if (catalog) return companion(host, catalogProbe({ url: url }, catalog), allowed, 0).then(origin => {
                     if (origin && origins.indexOf(origin) < 0) {
                         origins.push(origin);
@@ -1138,7 +1273,7 @@ export function createSource(configuration, sourceHost) {
                 if (generation !== setupGeneration) fail('configuration_changed');
                 config = { addons: addons, server: server,
                     approvedOrigins: Array.from(new Set(allowed.concat(setup.serverOrigin ? [setup.serverOrigin] : []))),
-                    account: null, pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: 0 };
+                    account: null, pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [] };
                 signin = null;
                 reset();
                 announce();
@@ -1162,8 +1297,9 @@ export function createSource(configuration, sourceHost) {
                         if (generation !== setupGeneration) fail('configuration_changed');
                         const found = collectionAddons(collection);
                         signin = { session: session, addons: found.addons, skipped: found.skipped, companions: [] };
-                        log(host, 'info', 'Signed in to Stremio', { addons: found.addons.length, skipped: found.skipped });
-                        return { origins: unique(found.addons.map(addonOrigin)), addons: found.addons.length, skipped: found.skipped };
+                        log(host, 'info', 'Signed in to Stremio', { addons: found.addons.length, skipped: found.skipped.length });
+                        logSkipped(host, found);
+                        return { origins: unique(found.addons.map(addonOrigin)), addons: found.addons.length, skipped: found.skipped.length };
                     }).catch(error => apiCall(host, 'logout', { type: 'Logout', authKey: session.authKey })
                         .then(() => { throw error; }, () => { throw error; }));
             });
@@ -1207,7 +1343,7 @@ export function createSource(configuration, sourceHost) {
             announce();
             const count = attempt.addons.length;
             return { account: 'stremio:' + attempt.session.user, label: 'Stremio', detail: attempt.session.email + ' · ' + count
-                + (count === 1 ? ' add-on' : ' add-ons') + (attempt.skipped ? ' (' + attempt.skipped + ' skipped)' : '') };
+                + (count === 1 ? ' add-on' : ' add-ons') + (attempt.skipped.length ? ' (' + attempt.skipped.length + ' skipped)' : '') };
         },
         refreshAccount: (args, host) => refresh(host).then(() => summary()),
         validateServer: args => {
@@ -1272,38 +1408,41 @@ export function createSource(configuration, sourceHost) {
                 title: titles.indexOf(titles[index]) !== titles.lastIndexOf(titles[index]) ? row.addon.manifest.name + ' · ' + titles[index]
                     : titles[index], collectionType: row.catalog.type === 'series' ? 'tvshows' : 'movies', placement: 'home' }))) };
         },
-        browse: (args, host) => config.account && args.parentId === libraryId ? libraryPage(args, host) : catalogPage(args, host, false),
-        latest: (args, host) => {
+        browse: reported('browse', (args, host) => config.account && args.parentId === libraryId ? libraryPage(args, host)
+            : catalogPage(args, host, false)),
+        latest: reported('latest', (args, host) => {
             const limit = Math.min(100, Math.max(1, bounded(args.limit, 1000, 20)));
             if (!config.account || !args.parentId) return { items: [], cursor: null, exhausted: true };
             return (args.parentId === libraryId ? libraryPage({ limit: limit, sortBy: 'DateCreated', sortOrder: 'Descending' }, host)
-                : catalogPage({ parentId: args.parentId, limit: limit }, host, false)).then(page => ({ items: page.items, cursor: null, exhausted: true }));
-        },
-        filterOptions: (args, host) => {
+                : catalogPage({ parentId: args.parentId, limit: limit }, host, false, true))
+                .then(page => ({ items: page.items, cursor: null, exhausted: true }));
+        }),
+        filterOptions: reported('filterOptions', (args, host) => {
             if (!config.account || args.parentId !== libraryId) fail('unsupported_operation');
             return libraryItems(host).then(items => {
                 const types = [], labels = { Movie: 'Movies', Series: 'Series', Video: 'Other' };
                 items.forEach(record => {
                     const type = seriesType(record.type);
-                    if (!record.removed && !record.temp && !types.includes(type)) types.push(type);
+                    if (!record.removed && !types.includes(type)) types.push(type);
                 });
                 return { itemTypes: types.sort().map(type => ({ label: labels[type], value: type })),
                     supported: ['includeItemTypes', 'filters:IsPlayed', 'filters:IsUnplayed', 'filters:IsResumable'] };
             });
-        },
+        }),
         // Stremio's Continue Watching: in-progress entries, including temporary ones, most recent first.
-        resume: (args, host) => {
+        resume: reported('resume', (args, host) => {
             if (!config.account) return { items: [], cursor: null, exhausted: true };
             return libraryItems(host).then(items => {
                 const rows = [];
                 items.forEach(record => {
-                    if (record.type !== 'other' && (!record.removed || record.temp) && milliseconds(record.state.timeOffset) > 0)
+                    if (record.type !== 'other' && !live(record) && (!record.removed || record.temp)
+                        && milliseconds(record.state.timeOffset) > 0)
                         rows.push({ record: record, at: time(record.state.lastWatched) || time(record._mtime) });
                 });
                 rows.sort((a, b) => b.at - a.at);
                 return localPage(rows, args, row => resumeEntry(row.record));
             });
-        },
+        }),
         report: (args, host) => {
             if (!config.account) fail('unsupported_capability');
             if (!['start', 'progress', 'stop'].includes(args.event)) fail('invalid_report');

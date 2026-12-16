@@ -75,7 +75,7 @@ function catalogPaginationContract() {
 }
 export function run() {
     const requests = [], events = [], logs = [];
-    let headStatus = 200, contentType = 'video/mp4', contentLength = '1234';
+    let headStatus = 200, contentType = 'video/mp4', contentLength = '1234', headLocation;
     const host = {
         capabilities: { 'originGrants': true, 'httpMetadata': true },
         emit: (type, payload) => events.push({ type: type, payload: payload }),
@@ -83,8 +83,8 @@ export function run() {
         isLogEnabled: () => true,
         http: (url, options) => {
             requests.push({ url: url, options: options || {} });
-            if (options && options.method === 'HEAD') return Promise.resolve({ status: headStatus, body: '', headers: {
-                'content-type': contentType, 'content-length': contentLength } });
+            if (options && options.method === 'HEAD') return Promise.resolve({ status: headStatus, body: '', location: headLocation,
+                headers: { 'content-type': contentType, 'content-length': contentLength } });
             let body;
             if (url === origin + '/private-config/manifest.json') body = manifest;
             else if (url === server + '/settings') body = { values: { serverVersion: '4.20.8' } };
@@ -206,9 +206,20 @@ export function run() {
                 && result.delivery.sizeBytes === 80, 'chosen torrent file bytes take precedence over unrelated HEAD total');
             check(result.source.runtimeTicks === undefined && result.delivery.runtimeTicks === undefined,
                 'torrent file without duration remains unknown');
+            // Debrid links redirect to their CDN: playback hands the consented address to the player, which follows it.
             headStatus = 302;
-            return rejection(() => source.resolve({ itemId: itemId, stream: directId }, host), 'redirect_not_allowed');
+            return rejection(() => source.resolve({ itemId: itemId, stream: directId }, host), 'invalid_redirect');
         }).then(() => {
+            headLocation = 'http://cdn.example/film.mp4';
+            return rejection(() => source.resolve({ itemId: itemId, stream: directId }, host), 'invalid_redirect');
+        }).then(() => {
+            headLocation = 'https://cdn.example/d/film.mp4';
+            return rejection(() => source.download({ itemId: itemId, stream: directId, mode: 'original' }, host), 'redirect_not_allowed');
+        }).then(() => source.resolve({ itemId: itemId, stream: directId }, host)).then(result => {
+            check(result.url === 'https://media.example/film.mp4?token=private' && result.headers.Authorization === 'Bearer private'
+                && result.container === 'mp4' && result.source === undefined, 'a redirecting stream plays from its consented address');
+            check(!requests.some(entry => entry.url.startsWith('https://cdn.example')), 'the redirect target is not contacted');
+            headLocation = undefined;
             headStatus = 405;
             return rejection(() => source.resolve({ itemId: itemId, stream: directId }, host), 'media_head_unsupported');
         }).then(() => {
