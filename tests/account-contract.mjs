@@ -618,6 +618,48 @@ function streamFeedback() {
         });
 }
 
+// Titles that no stream add-on can serve are lookups (playable: false); playable titles leave the field out.
+function playableItems() {
+    const f = fixture(), http = f.host.http;
+    f.host.http = (url, request) => url.startsWith(cinemeta + '/catalog/movie/top/search=')
+        ? Promise.resolve(reply({ metas: [{ id: 'tt001', name: 'Beta Film' }, { id: 'kitsu:1', name: 'Anime Film' }] })) : http(url, request);
+    f.catalogMetas.push({ id: 'kitsu:2', name: 'Anime Show' });
+    const playable = page => page.items.map(entry => [entry.title, entry.playable]);
+    const streamless = signedIn.addons.filter(addon => addon.manifest.id !== streamManifest.id);
+    const episode = JSON.stringify(['series', 'tt002:1:2', 'tt002']);
+    let source;
+    return live(f).then(value => {
+        source = value;
+        return source.search({ query: 'film', limit: 10 }, f.host);
+    }).then(page => {
+        equal(playable(page), [['Beta Film', undefined], ['Anime Film', false]], 'a search result no stream add-on serves is a lookup');
+        const row = source.libraries({}).items.find(entry => entry.title === 'Cinemeta · Popular · Movies').id;
+        return source.browse({ parentId: row, limit: 10 }, f.host);
+    }).then(page => {
+        equal(playable(page), [['Beta Film', undefined], ['Plain Film', undefined], ['Anime Show', false]],
+            'catalogue rows mark only the titles no stream add-on serves');
+        return Promise.all([source.details({ itemId: film }, f.host), source.details({ itemId: episode }, f.host)]);
+    }).then(values => {
+        equal(values.map(value => [value.item.title, value.item.playable]), [['Beta Film', undefined], ['Second', undefined]],
+            'details a stream add-on serves leave playable out');
+        f.collection = collection.filter(entry => entry.manifest.id !== streamManifest.id);
+        return live(f, { addons: streamless });
+    }).then(value => {
+        source = value;
+        return Promise.all([source.details({ itemId: film }, f.host), source.details({ itemId: show }, f.host),
+            source.details({ itemId: episode }, f.host), source.browse({ parentId: libraryId, limit: 10 }, f.host)]);
+    }).then(values => {
+        equal(values.slice(0, 3).map(value => [value.item.title, value.item.playable]), [['Beta Film', false], ['alpha Series', false],
+            ['Second', false]], 'without a stream add-on, details are lookups');
+        check(values[3].items.length && values[3].items.every(entry => entry.playable === false), 'and so are library entries');
+        f.collection = copy(collection);
+        return live(f, { addons: streamless, pendingAddons: [{ url: streamsUrl, manifest: streamManifest }],
+            approvedOrigins: signedIn.approvedOrigins.filter(origin => origin !== streams) });
+    }).then(value => value.details({ itemId: film }, f.host)).then(value => {
+        equal([value.item.title, value.item.playable], ['Beta Film', undefined], 'a stream add-on waiting for a connection grant still counts');
+    });
+}
+
 // Home asks for every row at once and again on refreshes; a row is fetched once a while, not each time.
 function homeRowsAndLibrary() {
     const f = fixture(), http = f.host.http;
@@ -693,6 +735,6 @@ function libraryInParts() {
 
 export function runAccountContract() {
     return sequence([signIn, inspectionBounds, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
-        accountServer, manualUnchanged, realCollection, installedConfiguration, streamFeedback, homeRowsAndLibrary, libraryInParts],
+        accountServer, manualUnchanged, realCollection, installedConfiguration, streamFeedback, playableItems, homeRowsAndLibrary, libraryInParts],
         run => run());
 }

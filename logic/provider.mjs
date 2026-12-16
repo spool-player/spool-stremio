@@ -595,6 +595,11 @@ export function createSource(configuration, sourceHost) {
         }
         return parsed.url;
     }
+    // A title that no stream add-on can serve is only a lookup (Item.playable false). An add-on still waiting for a
+    // connection grant counts as able to serve, since granting it makes the title playable.
+    function lookupOnly(type, id) {
+        return !config.addons.concat(config.pendingAddons).some(addon => supports(addon, 'stream', type, id));
+    }
     function item(meta, type) {
         if (!object(meta) || !identifier(meta.id)) return undefined;
         const title = words(meta.name) || words(meta.title);
@@ -610,6 +615,7 @@ export function createSource(configuration, sourceHost) {
         if (rating > 0 && rating <= 10) result.communityRating = rating;
         const runtime = words(meta.runtime) && /^(\d{1,4})\s*min/i.exec(meta.runtime.trim());
         if (runtime && Number(runtime[1]) > 0) result.runtimeTicks = Number(runtime[1]) * 60000 * ticksPerMs;
+        if (lookupOnly(type, meta.id)) result.playable = false;
         return result;
     }
     function catalogs(search) {
@@ -732,12 +738,14 @@ export function createSource(configuration, sourceHost) {
     }
     function episodeItem(entry, parent, parentId) {
         const season = episodeNumber(entry.season), episode = episodeNumber(entry.episode);
-        return { id: key(['series', entry.id, unpack(parentId, 2)[1]]),
+        const result = { id: key(['series', entry.id, unpack(parentId, 2)[1]]),
             title: words(entry.title) || words(entry.name) || (episode === undefined ? 'Episode' : 'Episode ' + episode),
             type: 'Episode', seriesId: parentId, seriesName: words(parent.name) || words(parent.title),
             seasonId: season === undefined ? undefined : key([parentId, String(season)]), season: season, episode: episode,
             overview: words(entry.overview) || '', thumbTag: image(entry.thumbnail), posterTag: image(parent.poster),
             premiereDate: words(entry.released) };
+        if (lookupOnly('series', entry.id)) result.playable = false;
+        return result;
     }
     function detail(args, host) {
         const parts = unpack(args.itemId, 2);
@@ -1074,7 +1082,8 @@ export function createSource(configuration, sourceHost) {
         const state = record.state;
         const result = defined({ id: key([record.type, record._id]), title: words(record.name) || record._id, type: seriesType(record.type),
             favorite: !record.removed }, { posterTag: image(record.poster), runtimeTicks: ticks(state.duration),
-            datePlayed: isoDate(state.lastWatched), dateCreated: isoDate(record._ctime) });
+            datePlayed: isoDate(state.lastWatched), dateCreated: isoDate(record._ctime),
+            playable: lookupOnly(record.type, record._id) ? false : undefined });
         // A series' position and watch count belong to its last episode, not the whole series.
         if (record.type !== 'series')
             defined(result, { played: watched(record), playCount: milliseconds(state.timesWatched), resumeTicks: ticks(state.timeOffset) });

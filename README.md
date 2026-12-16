@@ -40,7 +40,9 @@ redirects (debrid links) plays from the approved address and the player follows 
 downloads of such links are refused. When nothing can play, the stream list shows the account's
 stream add-ons that are skipped or waiting for permission, and says whether no stream add-on is
 installed or the installed ones found nothing; torrents without a streaming server stay listed,
-disabled. Home rows reuse a catalogue response for five minutes, and a library past Spool's 8 MiB
+disabled. Titles that no stream add-on can serve are marked as lookups (`playable: false`), so
+search prefers a playable copy from another source; a stream add-on waiting for permission still
+counts. Home rows reuse a catalogue response for five minutes, and a library past Spool's 8 MiB
 response bound loads in parts. Add a streaming server in
 the account's settings. Removing the account signs it out of Stremio. Premium profile add-on lists
 are not used.
