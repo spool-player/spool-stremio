@@ -103,8 +103,12 @@ function fixture() {
             return reply({ result: { addons: f.collection, lastModified: '2026-03-01T00:00:00Z' } });
         }
         if (method === 'datastoreGet') {
-            equal([body.collection, body.ids, body.all], ['libraryItem', [], true], 'library request shape');
-            return reply({ result: f.library });
+            if (body.all) {
+                equal([body.collection, body.ids, body.all], ['libraryItem', [], true], 'library request shape');
+                return reply({ result: f.library });
+            }
+            equal([body.collection, body.ids.length, body.all], ['libraryItem', 1, false], 'library item request shape');
+            return reply({ result: f.library.filter(entry => entry && entry._id === body.ids[0]) });
         }
         if (method === 'datastorePut') {
             equal([body.collection, body.changes.length], ['libraryItem', 1], 'library write shape');
@@ -364,6 +368,11 @@ function progressWrites() {
         const item = last();
         equal([item._id, item.state.video_id, item.state.timeWatched, item.state.overallTimeWatched, item.state.timeOffset,
             item.state.watched], ['tt002', 'tt002:1:3', 0, 1000000, 10000, 'tt002:1:2:2:eJyTZwAAAEAAIA=='], 'next episode recorded on its series');
+        const writes = f.puts.length;
+        return source.played({ itemId: JSON.stringify(['series', 'tt002:1:2', 'tt002']), value: true }, f.host)
+            .then(() => equal(f.puts.length, writes, "marking another episode leaves the series' progress alone"));
+    }).then(() => source.played({ itemId: episode, value: true }, f.host)).then(() => {
+        equal([last().state.video_id, last().state.flaggedWatched, last().state.timeOffset], ['tt002:1:3', 1, 0], 'current episode marked watched');
         return source.report({ event: 'start', itemId: JSON.stringify(['movie', 'tt009']), positionTicks: '0' }, f.host);
     }).then(() => {
         const item = last();
@@ -389,6 +398,35 @@ function progressWrites() {
         return rejects(() => source.played({ itemId: JSON.stringify([show, '1']), value: true }, f.host), 'invalid_item_id');
     }).then(() => rejects(() => source.report({ event: 'progress', itemId: film, positionTicks: '-1' }, f.host), 'invalid_position'))
         .then(() => { Date.now = realNow; }, error => { Date.now = realNow; throw error; });
+}
+
+// datastorePut replaces whole items, so each write starts from the entry as the server holds it.
+function writesReadServer() {
+    const f = fixture();
+    const last = () => f.puts[f.puts.length - 1].changes[0];
+    const entry = id => f.library.find(value => value && value._id === id);
+    let source;
+    return live(f).then(value => {
+        source = value;
+        return source.browse({ parentId: libraryId, limit: 10 }, f.host);
+    }).then(() => {
+        // Another Stremio client changes and adds entries after Spool cached the library.
+        entry('tt001').state.timesWatched = 3;
+        f.library.push({ _id: 'tt009', name: 'Unsaved Film', type: 'movie', poster: null, posterShape: 'poster', removed: false,
+            temp: false, _ctime: '2026-12-01T00:00:00Z', _mtime: '2026-12-01T00:00:00Z', behaviorHints: hints, state: state({ timesWatched: 1 }) });
+        return source.report({ event: 'start', itemId: film, positionTicks: '6500000000' }, f.host);
+    }).then(() => {
+        equal([last()._id, last().state.timesWatched], ['tt001', 3], "a write keeps another client's newer change");
+        return source.report({ event: 'start', itemId: JSON.stringify(['movie', 'tt009']), positionTicks: '0' }, f.host);
+    }).then(() => {
+        equal([last()._id, last().removed, last().temp, last().state.timesWatched], ['tt009', false, false, 1],
+            'an entry missing from the cached library is updated, not replaced by a blank one');
+        entry('tt003').name = null;
+        const writes = f.puts.length;
+        return rejects(() => source.played({ itemId: JSON.stringify(['movie', 'tt003']), value: true }, f.host), 'library_item_unusable')
+            .then(() => source.report({ event: 'start', itemId: JSON.stringify(['movie', 'tt003']), positionTicks: '0' }, f.host))
+            .then(() => equal(f.puts.length, writes, 'an entry Spool cannot read is never overwritten'));
+    });
 }
 
 function consentAndArtwork() {
@@ -460,7 +498,7 @@ function manualUnchanged() {
 }
 
 export function runAccountContract() {
-    return sequence([signIn, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, consentAndArtwork, accountServer,
-        manualUnchanged],
+    return sequence([signIn, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
+        accountServer, manualUnchanged],
         run => run());
 }

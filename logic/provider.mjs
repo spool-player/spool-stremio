@@ -1017,14 +1017,26 @@ export function createSource(configuration, sourceHost) {
                 behaviorHints: { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false } };
         });
     }
+    // The entry as the server holds it now. A whole-item write built on the cached library could undo
+    // another client's recent change, or replace an entry the cache dropped with a blank one.
+    function serverRecord(target, host, session) {
+        return apiCall(network(host), 'datastoreGet', { authKey: session.authKey, collection: 'libraryItem', ids: [target.id], all: false })
+            .then(result => {
+                if (!Array.isArray(result)) fail('invalid_response');
+                const found = result.find(value => object(value) && value._id === target.id);
+                if (!found) return undefined;
+                if (!libraryRecord(found) || found.type !== target.type) fail('library_item_unusable');
+                if (library.account === session && library.items) library.items.set(found._id, found);
+                return found;
+            });
+    }
     // One write at a time per library entry, each a full item as datastorePut replaces it.
     function writeLibrary(itemId, host, create, change) {
         const session = config.account;
         if (!session) fail('unsupported_capability');
         const target = libraryTarget(itemId);
         const previous = writes.get(target.id) || Promise.resolve();
-        const next = previous.then(() => undefined, () => undefined).then(() => libraryItems(host)).then(items => {
-            const found = items.get(target.id);
+        const next = previous.then(() => undefined, () => undefined).then(() => serverRecord(target, host, session)).then(found => {
             return found || (create ? freshRecord(target, host) : undefined);
         }).then(record => {
             if (!record || config.account !== session) return undefined;
@@ -1312,14 +1324,14 @@ export function createSource(configuration, sourceHost) {
         played: (args, host) => {
             if (typeof args.value !== 'boolean') fail('invalid_value');
             return writeLibrary(args.itemId, host, args.value, (record, state, target) => {
-                if (target.video && state.video_id !== target.video && !args.value) return false;
-                if (target.video) nextVideo(state, target.video);
+                // The series entry tracks one episode's progress. Per-episode marks live in Stremio's
+                // watched bitfield, which is not written, so another episode leaves the entry alone.
+                if (target.video && state.video_id !== target.video) return false;
                 if (args.value) {
                     if (!target.video || !milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
                     state.flaggedWatched = 1;
                     state.lastWatched = new Date().toISOString();
                 } else {
-                    // Per-episode marks live in Stremio's compressed bitfield, which is left as it is.
                     if (!target.video) state.timesWatched = 0;
                     state.flaggedWatched = 0;
                 }
