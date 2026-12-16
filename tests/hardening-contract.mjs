@@ -127,6 +127,86 @@ function redirectConsent() {
     });
 }
 
+// Add-ons can answer from another host: an archive add-on on Vercel answers its manifest and streams with a 307 to a
+// second deployment. Set up by URL, that host is named for the same consent as a companion catalogue host, before
+// Spool contacts it, and a stream request that meets it later lists the add-on with the host to allow rather than
+// failing. Plain-HTTP and local-network destinations are never offered.
+function redirectingAddon() {
+    const front = 'https://front.example', back = 'https://back.example', film = JSON.stringify(['movie', 'tt001']);
+    const archive = { id: 'archive', name: 'Archive', types: ['movie'], resources: ['stream'], idPrefixes: ['tt'], catalogs: [] };
+    let target = back, catalogue = null;
+    const { host, requests } = fixture(url => {
+        if (catalogue && url === front + manifestPath) return reply(catalogue);
+        if (catalogue && url.startsWith(front + '/' + secret + '/catalog/')) return redirect(target + '/catalog.json');
+        if (url.startsWith(front + '/')) return redirect(target + url.slice(front.length));
+        if (url === back + manifestPath) return reply(archive);
+        if (url.startsWith(back + '/' + secret + '/stream/')) return reply({ streams: [{ name: 'Archive film', url: media + '/film.mp4' }] });
+        return reply({}, 404);
+    }, {});
+    const setup = { addons: [front + manifestPath] }, allowed = { addons: setup.addons, imageOrigins: [back] };
+    const streams = source => source.streams({ itemId: film }, host).then(result => result.items.map(entry =>
+        [entry.title, entry.kind, entry.disabled, entry.reason, entry.origin]));
+    let source = createSource({}, host);
+    return source.inspectConnections(setup, host).then(result => {
+        equal([result.origins, result.connections], [[back], [{ origin: back, addon: front, purpose: 'Add-on server' }]],
+            'a manifest host is named by origin and purpose, never by path');
+        equal(requests.some(entry => entry.url.startsWith(back)), false, 'and not contacted before consent');
+        return source.inspectConnections(allowed, host);
+    }).then(result => {
+        equal(result.origins, [], 'once allowed, the manifest reads');
+        return source.configure(allowed, host);
+    }).then(result => streams(createSource(result.configuration, host))).then(rows => {
+        equal(rows, [['Archive film', 'HTTP', false, '', undefined]], 'streams follow the allowed host');
+        source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
+        requests.length = 0;
+        return streams(source);
+    }).then(rows => {
+        equal(rows, [['Archive', 'Add-on', true, 'connection_required', back]], 'a stream add-on that meets a new host asks for it');
+        equal(requests.some(entry => entry.url.startsWith(back)), false, 'without contacting it');
+        equal(source.configuration({}).connections, [back], 'settings list it too');
+        source.approveOrigin({ origin: back, purpose: 'connection' });
+        return streams(source);
+    }).then(rows => {
+        equal(rows, [['Archive film', 'HTTP', false, '', undefined]], 'once allowed, the add-on lists its streams');
+        equal(source.configuration({}).connections, [], 'and the connection is no longer waiting');
+        // Plain HTTP, local-network addresses and names, carrier-grade NAT and 0.0.0.0 are never offered.
+        return sequence(['http://192.168.1.20', 'https://192.168.1.20', 'https://[fd00::1]', 'https://[::]', 'https://[::ffff:c0a8:114]',
+            'https://0.0.0.0', 'https://100.64.0.10',
+            'https://nas.local', 'https://media.home.arpa', 'https://router.lan', 'https://nas', 'https://router.localdomain',
+            'https://[::7f00:1]', 'https://[64:ff9b::7f00:1]', 'https://[fec0::1]', 'https://[ff02::1]', 'https://224.0.0.1',
+            'https://198.18.0.1', 'https://db.internal'], value => {
+            target = value;
+            source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
+            return rejects(() => source.streams({ itemId: film }, host), 'redirect_origin_not_allowed').then(() => {
+                equal(source.configuration({}).connections, [], value + ' is not offered');
+                return rejects(() => createSource({}, host).inspectConnections(setup, host), 'redirect_origin_not_allowed');
+            });
+        });
+    }).then(() => {
+        // Nor does an account's settings offer it: a granted connection would hold for every add-on.
+        source = createSource({ account: { authKey: 'session', user: 'viewer' }, addons: [{ url: front + manifestPath, manifest: archive }],
+            approvedOrigins: [front] }, host);
+        return rejects(() => source.streams({ itemId: film }, host), 'redirect_origin_not_allowed');
+    }).then(() => {
+        equal(source.configuration({}).connections, [], 'account settings do not list it');
+        return rejects(() => source.approveOrigin({ origin: 'https://db.internal', purpose: 'connection' }), 'invalid_origin');
+    }).then(() => sequence(['https://203.0.113.9', 'https://[2001:db8::1]', 'https://media.example:8443'], value => {
+        // Public HTTPS addresses and ports are offered.
+        target = value;
+        source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
+        return streams(source).then(rows => equal(rows, [['Archive', 'Add-on', true, 'connection_required', value]], value + ' is offered'));
+    })).then(() => {
+        // A first catalogue's companion host is offered on the same terms.
+        catalogue = Object.assign({}, archive, { resources: ['catalog', 'stream'], catalogs: [{ type: 'movie', id: 'top' }] });
+        target = 'http://192.168.1.20';
+        return createSource({}, host).inspectConnections(setup, host);
+    }).then(result => {
+        equal(result.origins, [], 'a local-network companion catalogue host is not offered');
+        target = 'https://catalogues.example';
+        return createSource({}, host).inspectConnections(setup, host);
+    }).then(result => equal(result.origins, ['https://catalogues.example'], 'an HTTPS companion catalogue host is'));
+}
+
 function serverSettings() {
     const { source, host, requests, events } = fixture(url => url === addon + manifestPath ? reply(basic) : settings, {});
     const setup = { addons: [addon + manifestPath], server: server + '/streaming/' };
@@ -194,7 +274,7 @@ function catalogAndEpisodes() {
     let catalog = 'mixed', metadata = 'fallback';
     const { source, host, requests } = fixture(url => {
         if (url.includes('/catalog/')) {
-            const offset = Number(/skip=(\d+)/.exec(url)[1]);
+            const skip = /skip=(\d+)/.exec(url), offset = skip ? Number(skip[1]) : 0;
             if (catalog === 'malformed') return reply({ metas: {} });
             if (catalog === 'null') return reply({ metas: null });
             return reply({ metas: catalog === 'repeat' ? entries : entries.slice(offset) });
@@ -218,17 +298,22 @@ function catalogAndEpisodes() {
         return source.browse({ parentId: parent, limit: 1, cursor: page.cursor }, host);
     }).then(page => {
         equal([page.exhausted, page.cursor], [true, null], 'empty skip page closes catalog');
-        equal(requests.map(entry => /skip=(\d+)/.exec(entry.url)[1]), ['0', '2', '4'], 'skip wire offsets');
+        equal(requests.map(entry => (/skip=(\d+)/.exec(entry.url) || ['', 'none'])[1]), ['none', 'none', '4'], 'skip wire offsets: the rest of a page, then where it ends');
         const start = requests.length;
         return sequence([[true, null], [5, '[0,null]'], [5, '[2,0]']], pair => rejects(
             () => source.browse({ parentId: parent, limit: pair[0], cursor: pair[1] }, host), 'invalid_pagination'
         )).then(() => equal(requests.length, start, 'invalid pagination does not go on the wire'));
     }).then(() => {
         catalog = 'repeat';
-        return source.search({ query: '合法/🎬', limit: 1 }, host).then(page => source.search({ query: '合法/🎬', cursor: page.cursor }, host));
+        // The second page reads the rest of the first; the third, asked with skip, repeats it.
+        return source.search({ query: '合法/🎬', limit: 1 }, host).then(page => source.search({ query: '合法/🎬', cursor: page.cursor }, host))
+            .then(page => {
+                equal([page.exhausted, page.items.map(item => item.title)], [false, ['Next']], 'the rest of the first page');
+                return source.search({ query: '合法/🎬', cursor: page.cursor }, host);
+            });
     }).then(page => {
         equal([page.exhausted, page.items.length], [true, 0], 'ignored skip cannot loop');
-        equal(requests[3].url.includes('search=' + encodeURIComponent('合法/🎬') + '&skip=0'), true, 'search extra escaping');
+        equal(requests[3].url.endsWith('/search=' + encodeURIComponent('合法/🎬') + '.json'), true, 'search extra escaping');
         catalog = 'malformed';
         return rejects(() => source.browse({}, host), 'invalid_catalog');
     }).then(() => {
@@ -474,6 +559,6 @@ function streamRefreshRace() {
 }
 
 export function runHardeningContract() {
-    return sequence([urlsAndManifests, redirectConsent, serverSettings, errorRedaction, catalogAndEpisodes,
+    return sequence([urlsAndManifests, redirectConsent, redirectingAddon, serverSettings, errorRedaction, catalogAndEpisodes,
         mediaAndSubtitles, torrentFilesAndRetry, subtitleDeadline, configurationRaces, streamRefreshRace], run => run());
 }

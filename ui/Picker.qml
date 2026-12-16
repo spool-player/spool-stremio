@@ -14,6 +14,8 @@ FocusScope {
     property string error: ""
     property string destination: provider ? provider.arguments.origin || "" : ""
     property bool destinationApproved: false
+    // A stream add-on answered from a host not yet allowed: allowing it lists the streams again.
+    property string connectionAddon: ""
 
     function message(code) {
         const messages = {
@@ -26,6 +28,7 @@ FocusScope {
             "None of your add-ons provides streams for this title. Install a stream add-on in Stremio, then try again.",
             "addon_permission_required":
             "Waiting for permission to connect. Allow it in this account's settings, then try again.",
+            "connection_required": "Lists its streams from this host. Select it to allow the connection.",
             "local_files": "Not used: Local Files works only inside the Stremio app.",
             "legacy_addon": "Not used: this add-on uses Stremio's old add-on protocol, which Spool does not support.",
             "https_required": "Uses plain HTTP, which Spool allows only on your local network.",
@@ -107,6 +110,15 @@ FocusScope {
         })
     }
     function select(record) {
+        if (record.disabled && record.reason === "connection_required" && record.origin) {
+            error = ""
+            connectionAddon = record.title
+            destination = record.origin
+            destinationApproved = false
+            stage = "consent"
+            InputKeys.focus(confirmButton)
+            return
+        }
         if (record.disabled) {
             error = message(record.reason)
             return
@@ -124,7 +136,30 @@ FocusScope {
             prepare()
         }
     }
+    function connect() {
+        busy = true
+        error = ""
+        provider.allowOrigin(destination).then(() => provider.request("approveOrigin", {
+                                                                          "origin": destination,
+                                                                          "purpose": "connection"
+                                                                      })).then(() => {
+                                                                          busy = false
+                                                                          showStreams()
+                                                                      }, code => {
+                                                                          busy = false
+                                                                          error = code === "origin_denied"
+                                                                                  ? "Spool did not connect to "
+                                                                                    + destination + ", so "
+                                                                                    + connectionAddon
+                                                                                    + " cannot list its streams." :
+                                                                                    message(code)
+                                                                      })
+    }
     function finish() {
+        if (connectionAddon) {
+            connect()
+            return
+        }
         busy = true
         error = ""
         const grant = destinationApproved ? Promise.resolve() : provider.allowOrigin(destination).then(()
@@ -146,6 +181,7 @@ FocusScope {
         stream = ""
         file = null
         destination = ""
+        connectionAddon = ""
         load()
     }
     function back() {
@@ -194,7 +230,11 @@ FocusScope {
             text: root.busy ? (root.stage === "torrent" ? "Fetching the file list from your server…" : "Loading…") :
                               root.error || (root.stage === "torrent"
                                              ? "Choose the actual video file. The add-on's recommended file is marked." :
-                                               root.stage === "consent" ? "Connects to " + root.destination :
+                                               root.stage === "consent" ? (root.connectionAddon ? root.connectionAddon
+                                                                                                  + " lists its streams from "
+                                                                                                  + root.destination :
+                                                                                                  "Connects to "
+                                                                                                  + root.destination) :
                                                                           "Stream details come from your add-ons. HTTP plays directly; torrents use your configured server.")
             wrapMode: Text.WordWrap
         }
@@ -266,11 +306,12 @@ FocusScope {
             }
             ActionButton {
                 id: confirmButton
-                text: root.provider && root.provider.arguments.download ? (root.destinationApproved
-                                                                           ? "Download original" :
-                                                                             "Allow and download original") : (
-                                                                              root.destinationApproved ? "Play" :
-                                                                                                         "Allow and play")
+                text: root.connectionAddon ? "Allow and list streams" : root.provider
+                                             && root.provider.arguments.download ? (root.destinationApproved
+                                                                                    ? "Download original" :
+                                                                                      "Allow and download original") : (
+                                                                                       root.destinationApproved
+                                                                                       ? "Play" : "Allow and play")
                 visible: root.stage === "consent"
                 enabled: !root.busy
                 onClicked: root.finish()

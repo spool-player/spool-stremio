@@ -16,7 +16,7 @@ const addonNodes = 4000, addonBytes = 192 * 1024;
 const ticksPerMs = 10000, progressWriteMs = 60000, libraryTtlMs = 30000, catalogueTtlMs = 300000;
 // Companion probing stops well inside Spool's 15 s operation deadline.
 const inspectMs = 8000;
-const typeLabels = { movie: 'Movies', series: 'Series', channel: 'Channels', tv: 'TV' };
+const typeNouns = { movie: 'movies', series: 'series', channel: 'channels', tv: 'TV' };
 const typeWords = { movie: /\b(movies?|films?)\b/i, series: /\b(series|shows?|tv)\b/i, channel: /\bchannels?\b/i, tv: /\btv\b/i };
 function fail(code) { throw new Error(code); }
 function cancelled(error) { return ['cancelled', 'action_cancelled', 'operation_cancelled', 'operation_timeout'].includes(error.message); }
@@ -92,7 +92,7 @@ function parseUrl(value) {
     if (scheme === 'http' && !local) fail('https_required');
     const origin = scheme + '://' + host + (port && port !== (scheme === 'https' ? 443 : 80) ? ':' + port : '');
     const path = cleanPath(match[4] || '/'), query = match[5] || '';
-    return { url: origin + path + query, origin: origin, path: path, query: query };
+    return { url: origin + path + query, origin: origin, path: path, query: query, local: local };
 }
 function manifestUrl(value) {
     const url = parseUrl(value);
@@ -243,6 +243,21 @@ function redirectUrl(url, location) {
                 : base.path.slice(0, base.path.lastIndexOf('/') + 1)) + location;
     try { return parseUrl(destination); } catch (_) { fail('invalid_redirect'); }
 }
+// Spool may ask for a redirect host by name only when it is HTTPS outside the local network: an add-on must not be
+// able to steer requests to plain HTTP or into the viewer's network. Stricter than parseUrl's local, which decides
+// where plain HTTP is allowed: single-label and network-only names, special-purpose IPv4 ranges and any IPv6 address
+// outside global unicast (2000::/3: not ::, IPv4-mapped or -compatible, NAT64, site-local or multicast) count too.
+function consentable(destination) {
+    if (!destination.origin.startsWith('https://') || destination.local) return false;
+    const host = destination.origin.slice('https://'.length).replace(/:\d+$/, '').replace(/\.$/, '');
+    if (host.startsWith('[')) return /^\[[23][0-9a-f]{3}:/.test(host);
+    const ipv4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
+    if (ipv4) {
+        const a = Number(ipv4[1]), b = Number(ipv4[2]);
+        return !(a === 0 || a === 100 && b >= 64 && b <= 127 || a === 192 && b === 0 || a === 198 && (b === 18 || b === 19) || a >= 224);
+    }
+    return host.indexOf('.') > 0 && !/(^|\.)(local|localhost|localdomain|internal|intranet|lan|home|corp|private|home\.arpa)$/.test(host);
+}
 function request(host, url, options) {
     return Promise.resolve().then(() => host.http(url, options)).then(response => {
         if (!object(response) || !Number.isInteger(response.status) || response.status < 100 || response.status > 599)
@@ -264,7 +279,7 @@ function json(host, url, options, allowed, redirects, blocked) {
             if ((redirects || 0) >= 3) fail('redirect_limit');
             const destination = redirectUrl(url, response.location);
             if (!allowed.includes(destination.origin)) {
-                if (blocked) blocked(destination.origin);
+                if (blocked) blocked(destination);
                 fail('redirect_origin_not_allowed');
             }
             return json(host, destination.url, options, allowed, (redirects || 0) + 1, blocked);
@@ -327,8 +342,10 @@ function errorCode(error) {
 function firstCatalog(manifest) {
     return (manifest.catalogs || []).find(entry => !extras(entry).some(extra => extra.isRequired && extra.name !== 'skip'));
 }
+// The probe asks for the page browsing asks for first: a static host serves only the pages it publishes.
 function catalogProbe(addon, catalog) {
-    return endpoint(addon, 'catalog', catalog.type, catalog.id, extras(catalog).some(extra => extra.name === 'skip') ? 'skip=0' : '');
+    return endpoint(addon, 'catalog', catalog.type, catalog.id, extras(catalog).some(extra => extra.name === 'skip' && extra.isRequired)
+        ? 'skip=0' : '');
 }
 // Follows redirects within allowed origins and names the first destination outside them, uncontacted.
 function companion(host, url, allowed, depth) {
@@ -443,12 +460,20 @@ function logSkipped(host, found) {
     found.skipped.forEach(entry => log(host, 'info', 'Stremio add-on skipped', { addon: entry.name, code: entry.reason }));
     if (found.droppedCatalogs) log(host, 'info', 'Stremio catalogues over the limit left out', { count: found.droppedCatalogs });
 }
-// Home rows show library titles verbatim, so each names its type unless the catalogue already does.
+// Home rows show library titles verbatim, so each names its type unless the catalogue already does: "Popular movies".
 function catalogTitle(catalog) {
     const name = words(catalog.name) || catalog.id;
-    const label = typeLabels[catalog.type] || catalog.type.charAt(0).toUpperCase() + catalog.type.slice(1);
-    const pattern = typeWords[catalog.type];
-    return (pattern ? pattern.test(name) : name.toLowerCase().indexOf(catalog.type.toLowerCase()) >= 0) ? name : name + ' · ' + label;
+    // Any identifier is a catalogue type, "toString" included: only the tables' own entries count.
+    const known = Object.prototype.hasOwnProperty.call(typeNouns, catalog.type);
+    if (known ? typeWords[catalog.type].test(name) : name.toLowerCase().indexOf(catalog.type.toLowerCase()) >= 0) return name;
+    return known ? name + ' ' + typeNouns[catalog.type]
+        : name + ' · ' + catalog.type.charAt(0).toUpperCase() + catalog.type.slice(1);
+}
+// The add-on follows what the row lists, which then survives a shortened title; a catalogue named after its add-on
+// says the name once.
+function sourcedTitle(row) {
+    const title = catalogTitle(row.catalog), addon = row.addon.manifest.name;
+    return (words(row.catalog.name) || row.catalog.id).trim().toLowerCase() === addon.trim().toLowerCase() ? title : title + ' · ' + addon;
 }
 function milliseconds(value) { return Number.isSafeInteger(value) && value > 0 ? value : 0; }
 function ticks(value) {
@@ -539,14 +564,23 @@ export function createSource(configuration, sourceHost) {
             approvedOrigins: value.approvedOrigins, mediaOrigins: value.mediaOrigins, artworkOrigins: value.artworkOrigins,
             skipped: value.skipped };
     }
-    function block(origin) {
-        if (config.account && !config.approvedOrigins.includes(origin) && !blocked.includes(origin) && blocked.length < companionLimit)
+    // A host an add-on redirected to waits for the viewer's consent, in settings and the stream picker alike, only
+    // when it is HTTPS outside the local network: a granted connection holds in every add-on's requests.
+    function block(destination) {
+        const origin = destination.origin;
+        if (config.approvedOrigins.includes(origin) || !consentable(destination)) return false;
+        if (!blocked.includes(origin)) {
+            if (blocked.length >= companionLimit) return false;
             blocked = blocked.concat(origin);
+        }
+        return true;
     }
-    function addonJson(host, addon, resource, type, id, extra, snapshot) {
+    function addonJson(host, addon, resource, type, id, extra, snapshot, waiting) {
         current(snapshot);
         const allowed = snapshot.approvedOrigins.concat(parseUrl(addon.url).origin);
-        return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed, 0, block).then(response => {
+        return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed, 0, destination => {
+            if (block(destination) && waiting) waiting(destination.origin);
+        }).then(response => {
             current(snapshot);
             return response;
         });
@@ -633,7 +667,8 @@ export function createSource(configuration, sourceHost) {
             const fields = extras(catalog);
             const required = fields.filter(extra => extra.isRequired && extra.name !== 'skip');
             if (search ? fields.some(extra => extra.name === 'search') && required.every(extra => extra.name === 'search') : !required.length)
-                rows.push({ addon: addon, catalog: catalog, skip: fields.some(extra => extra.name === 'skip') });
+                rows.push({ addon: addon, catalog: catalog, skip: fields.some(extra => extra.name === 'skip'),
+                    skipRequired: fields.some(extra => extra.name === 'skip' && extra.isRequired) });
         }));
         return rows;
     }
@@ -661,13 +696,15 @@ export function createSource(configuration, sourceHost) {
         const selected = args.parentId ? all.filter(row => catalogId(row) === args.parentId) : all;
         if (args.parentId && !selected.length) fail('catalog_unavailable');
         const limit = Math.max(1, bounded(args.limit, 100, 50));
-        let index = 0, offset = 0, previous;
+        // A skip catalogue's cursor names the add-on's page (its skip) and how far into it the host has read.
+        let index = 0, offset = 0, previous, within = 0;
         if (args.cursor !== undefined && args.cursor !== null) {
             let cursor;
             try { cursor = JSON.parse(args.cursor); } catch (_) { fail('invalid_pagination'); }
-            if (!Array.isArray(cursor) || cursor.length < 2 || cursor.length > 3 || !cursor.every(Number.isInteger)) fail('invalid_pagination');
+            if (!Array.isArray(cursor) || cursor.length < 2 || cursor.length > 4 || !cursor.every(Number.isInteger)) fail('invalid_pagination');
             index = bounded(cursor[0], selected.length, 0); offset = bounded(cursor[1], 1000000, 0);
-            if (cursor.length === 3) previous = bounded(cursor[2], 0xffffffff, 0);
+            if (cursor.length >= 3) previous = bounded(cursor[2], 0xffffffff, 0);
+            if (cursor.length === 4) within = bounded(cursor[3], 1000000, 0);
         }
         if (index >= selected.length) return { items: [], exhausted: true, cursor: null };
         const row = selected[index];
@@ -676,7 +713,9 @@ export function createSource(configuration, sourceHost) {
             if (typeof args.query !== 'string') fail('invalid_search');
             try { extra.push('search=' + encodeURIComponent(args.query)); } catch (_) { fail('invalid_search'); }
         }
-        if (row.skip) extra.push('skip=' + offset);
+        // As in stremio-core, a first page carries no skip unless the catalogue requires one: a static host publishes
+        // ia-classics.json and ia-classics/skip=100.json, never ia-classics/skip=0.json.
+        if (row.skip && (offset || row.skipRequired)) extra.push('skip=' + offset);
         const extraText = extra.join('&');
         function load(network, state) {
             return addonJson(network, row.addon, 'catalog', row.catalog.type, row.catalog.id, extraText, state).then(response => {
@@ -689,26 +728,32 @@ export function createSource(configuration, sourceHost) {
         const page = !reuse ? load(host, snapshot)
             : cached(catalogues, endpoint(row.addon, 'catalog', row.catalog.type, row.catalog.id, extraText), host, load, false, catalogueTtlMs);
         return page.then(metas => {
-            const rows = row.skip ? metas : metas.slice(offset);
-            const fingerprint = row.skip && rows.length ? catalogFingerprint(rows) : undefined;
-            // An add-on that ignores skip would otherwise keep the catalogue open indefinitely.
-            const repeated = fingerprint !== undefined && fingerprint === previous;
+            const rows = row.skip ? metas.slice(within) : metas.slice(offset);
+            const fingerprint = row.skip && metas.length ? catalogFingerprint(metas) : undefined;
+            // An add-on that ignores skip would otherwise keep the catalogue open indefinitely. Reading on inside a
+            // page asks for that page again, so only a new page can repeat the last one.
+            const repeated = !within && fingerprint !== undefined && fingerprint === previous;
             const items = [];
             let consumed = 0;
             while (!repeated && consumed < rows.length && items.length < limit) {
                 const value = item(rows[consumed++], row.catalog.type);
                 if (value) items.push(value);
             }
-            const end = offset + consumed;
-            const more = !repeated && end <= 1000000 && (row.skip ? consumed > 0 : consumed < rows.length);
-            const next = more ? row.skip ? [index, end, fingerprint] : [index, end] : [index + 1, 0];
+            // The next skip is where the add-on's page ends, as in stremio-core: a static host publishes only its own
+            // page boundaries, so a host page smaller than the add-on's reads the rest of that page next.
+            const read = Math.min(within, metas.length) + consumed, end = row.skip ? offset + metas.length : offset + consumed;
+            const next = repeated || !metas.length || end > 1000000 ? [index + 1, 0]
+                : row.skip ? read < metas.length ? [index, offset, fingerprint, read] : [index, end, fingerprint]
+                    : consumed < rows.length ? [index, end] : [index + 1, 0];
             const exhausted = next[0] >= selected.length;
             return { items: items, exhausted: exhausted, cursor: exhausted ? null : JSON.stringify(next) };
         }, error => {
             error.addon = row.addon.manifest.name;
+            // A static host has no page past its last one: a later page that is not there ends the catalogue.
+            const ended = row.skip && offset > 0 && error.message === 'http_404';
             // Search spans every catalogue: one failing add-on costs its own results only.
-            if (!search || args.parentId || cancelled(error) || error.message === 'configuration_changed') throw error;
-            log(host, 'warn', 'Stremio catalogue skipped', { addon: error.addon, code: error.message });
+            if (!ended && (!search || args.parentId || cancelled(error) || error.message === 'configuration_changed')) throw error;
+            if (!ended) log(host, 'warn', 'Stremio catalogue skipped', { addon: error.addon, code: error.message });
             const exhausted = index + 1 >= selected.length;
             return { items: [], exhausted: exhausted, cursor: exhausted ? null : JSON.stringify([index + 1, 0]) };
         });
@@ -772,12 +817,15 @@ export function createSource(configuration, sourceHost) {
         const parts = unpack(args.itemId, 2);
         return cached(streams, key(parts), host, (network, snapshot, previous) => {
             const candidates = snapshot.addons.filter(addon => supports(addon, 'stream', parts[0], parts[1]));
-            const rows = [], errors = [];
+            const rows = [], errors = [], connections = [];
             const prior = new Map((previous || []).map(row => [row.identity, row.id]));
             const seen = new Set();
             let chain = Promise.resolve();
             candidates.forEach((addon, addonIndex) => {
-                chain = chain.then(() => addonJson(network, addon, 'stream', parts[0], parts[1], '', snapshot)).then(response => {
+                let waiting;
+                chain = chain.then(() => addonJson(network, addon, 'stream', parts[0], parts[1], '', snapshot, origin => {
+                    waiting = origin;
+                })).then(response => {
                     if (response.streams !== null && !Array.isArray(response.streams)) fail('invalid_streams');
                     (response.streams || []).forEach((stream, index) => {
                         if (!object(stream) || !Object.keys(stream).length) return;
@@ -802,15 +850,24 @@ export function createSource(configuration, sourceHost) {
                     });
                 }).catch(error => {
                     if (cancelled(error) || error.message === 'configuration_changed') throw error;
-                    errors.push(error.message);
+                    if (waiting && error.message === 'redirect_origin_not_allowed') connections.push({ name: addon.manifest.name, origin: waiting });
+                    else errors.push(error.message);
                     log(network, 'warn', 'Add-on stream request failed', { code: error.message });
                 });
             });
             return chain.then(() => {
-                if (!rows.length && errors.length) fail(errors[0]);
+                if (!rows.length && !connections.length && errors.length) fail(errors[0]);
                 log(network, 'debug', 'Loaded stream choices', { count: rows.length, failedAddons: errors.length });
                 // With nothing playable, the stream add-ons Spool could not use say why, as entries of their own.
                 if (rows.some(row => !row.disabled)) return rows;
+                // A stream add-on that answered from a host not yet allowed names it, for the picker to ask.
+                connections.forEach(entry => {
+                    const identity = key(['connection', entry.name, entry.origin]);
+                    if (seen.has(identity)) return;
+                    seen.add(identity);
+                    rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity, title: entry.name,
+                        detail: entry.origin, addon: '', kind: 'Add-on', disabled: true, reason: 'connection_required', origin: entry.origin });
+                });
                 streamNotices(snapshot, parts[0], parts[1]).forEach(notice => {
                     const identity = key(['notice', notice.name, notice.reason]);
                     if (seen.has(identity)) return;
@@ -1121,7 +1178,8 @@ export function createSource(configuration, sourceHost) {
             const entry = video ? episodeItem(video, parent, parentId) : defined({ id: key(['series', state.video_id, record._id]),
                 title: episode === undefined ? 'Episode' : 'Episode ' + episode, type: 'Episode', seriesId: parentId,
                 seriesName: words(record.name) || record._id }, { season: season, episode: episode,
-                seasonId: season === undefined ? undefined : key([parentId, String(season)]) });
+                seasonId: season === undefined ? undefined : key([parentId, String(season)]),
+                playable: lookupOnly('series', state.video_id) ? false : undefined });
             return defined(entry, Object.assign({ seriesPosterTag: image(record.poster), posterTag: entry.posterTag || image(record.poster) }, progress));
         }
         const result = libraryEntry(record), rich = parent && item(parent, record.type);
@@ -1254,7 +1312,7 @@ export function createSource(configuration, sourceHost) {
     return {
         describe: () => ({ capabilities: capabilities() }),
         // A reconnect draft holds the saved account, which QML must not see.
-        configuration: () => draft ? { mode: 'setup' } : config.account ? summary() : { mode: 'manual',
+        configuration: () => draft ? { mode: 'setup' } : config.account ? summary() : { mode: 'manual', connections: blocked.slice(),
             configuration: { addons: config.addons, server: config.server, approvedOrigins: config.approvedOrigins } },
         validateUrls: args => {
             const setup = setupUrls(args);
@@ -1266,17 +1324,32 @@ export function createSource(configuration, sourceHost) {
             const allowed = setup.urls.map(url => parseUrl(url).origin).concat(setup.imageOrigins);
             const origins = [], addons = [], connections = [];
             let chain = Promise.resolve();
-            setup.urls.forEach(url => { chain = chain.then(() => json(host, url, undefined, allowed).then(manifest => {
+            setup.urls.forEach(url => { chain = chain.then(() => {
+                let redirected;
+                return json(host, url, undefined, allowed, 0, destination => {
+                    if (consentable(destination)) redirected = destination.origin;
+                }).catch(error => {
+                    // A manifest answered from another host is named for consent like a companion catalogue host;
+                    // saving with it allowed reads the manifest. Its path stays out: it can hold private keys.
+                    if (!redirected || error.message !== 'redirect_origin_not_allowed') throw error;
+                    if (origins.indexOf(redirected) < 0) {
+                        origins.push(redirected);
+                        connections.push({ origin: redirected, addon: parseUrl(url).origin, purpose: 'Add-on server' });
+                    }
+                    return null;
+                });
+            }).then(manifest => {
+                if (!manifest) return undefined;
                 const valid = validateManifest(manifest);
                 addons.push({ name: valid.name, resources: valid.resources.map(entry => typeof entry === 'string' ? entry : entry.name) });
                 const catalog = firstCatalog(valid);
                 if (catalog) return companion(host, catalogProbe({ url: url }, catalog), allowed, 0).then(origin => {
-                    if (origin && origins.indexOf(origin) < 0) {
+                    if (origin && consentable(parseUrl(origin)) && origins.indexOf(origin) < 0) {
                         origins.push(origin);
                         connections.push({ origin: origin, addon: manifest.name, purpose: 'Companion catalogue' });
                     }
                 });
-            })); });
+            }); });
             return chain.then(() => ({ origins: origins, addons: addons, connections: connections }));
         },
         configure: (args, host) => {
@@ -1303,6 +1376,7 @@ export function createSource(configuration, sourceHost) {
                     approvedOrigins: Array.from(new Set(allowed.concat(setup.serverOrigin ? [setup.serverOrigin] : []))),
                     account: null, pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [] };
                 signin = null;
+                blocked = [];
                 reset();
                 announce();
                 return { account: 'stremio', label: 'Stremio', detail: addons.length + ' add-ons', configuration: persisted(config) };
@@ -1334,7 +1408,7 @@ export function createSource(configuration, sourceHost) {
         },
         // Step 2, once those hosts are granted: name the companion catalogue hosts their catalogues redirect to.
         // Bounded so slow add-ons cannot fail sign-in; a host found later waits for consent in settings.
-        // Only HTTPS hosts are granted unasked: a redirect never opens a private-network address.
+        // Only HTTPS hosts outside the local network are granted unasked: a redirect never opens a private-network address.
         inspectAccount: (args, host) => {
             const attempt = signin;
             if (!attempt) fail('sign_in_required');
@@ -1352,7 +1426,7 @@ export function createSource(configuration, sourceHost) {
             return (host.delay ? Promise.race([probes, host.delay(inspectMs)]) : probes).then(() => {
                 expired = true;
                 if (signin !== attempt) fail('configuration_changed');
-                attempt.companions = unique(found.filter(origin => origin && origin.startsWith('https://'))).slice(0, companionLimit);
+                attempt.companions = unique(found.filter(origin => origin && consentable(parseUrl(origin)))).slice(0, companionLimit);
                 return { origins: attempt.companions };
             });
         },
@@ -1421,6 +1495,7 @@ export function createSource(configuration, sourceHost) {
                 sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins, mediaOrigins: config.mediaOrigins });
                 return {};
             }
+            blocked = blocked.filter(value => value !== origin);
             if (config.approvedOrigins.includes(origin)) return {};
             config.approvedOrigins = config.approvedOrigins.concat(origin);
             sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins });
@@ -1428,13 +1503,14 @@ export function createSource(configuration, sourceHost) {
         },
         libraries: () => {
             const rows = catalogs(false);
-            if (!config.account) return { items: rows.map(row => ({ id: catalogId(row), title: row.addon.manifest.name + ' · '
-                + (words(row.catalog.name) || row.catalog.id), collectionType: row.catalog.type === 'series' ? 'tvshows' : 'movies' })) };
+            const collection = row => row.catalog.type === 'series' ? 'tvshows' : 'movies';
+            if (!config.account)
+                return { items: rows.map(row => ({ id: catalogId(row), title: sourcedTitle(row), collectionType: collection(row) })) };
             // One library for the account; catalogues are Home rows (Spool versions without placement list them too).
             const titles = rows.map(row => catalogTitle(row.catalog));
             return { items: [{ id: libraryId, title: 'Stremio' }].concat(rows.map((row, index) => ({ id: catalogId(row),
-                title: titles.indexOf(titles[index]) !== titles.lastIndexOf(titles[index]) ? row.addon.manifest.name + ' · ' + titles[index]
-                    : titles[index], collectionType: row.catalog.type === 'series' ? 'tvshows' : 'movies', placement: 'home' }))) };
+                title: titles.indexOf(titles[index]) !== titles.lastIndexOf(titles[index]) ? sourcedTitle(row) : titles[index],
+                collectionType: collection(row), placement: 'home' }))) };
         },
         browse: reported('browse', (args, host) => config.account && args.parentId === libraryId ? libraryPage(args, host)
             : catalogPage(args, host, false)),
@@ -1551,7 +1627,7 @@ export function createSource(configuration, sourceHost) {
             return localPage(videos, args, entry => episodeItem(entry, value, args.seriesId));
         }),
         streams: (args, host) => streamList(args, host, true).then(rows => ({ items: rows.map(row => ({ id: row.id, title: row.title,
-            detail: row.detail, addon: row.addon, kind: row.kind, disabled: row.disabled, reason: row.reason })) })),
+            detail: row.detail, addon: row.addon, kind: row.kind, disabled: row.disabled, reason: row.reason, origin: row.origin })) })),
         files: (args, host) => {
             const snapshot = config;
             return chosen(args, host).then(choice => {

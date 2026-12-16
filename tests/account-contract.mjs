@@ -137,8 +137,8 @@ function fixture() {
             }
             if (request && request.method === 'HEAD') return Promise.resolve({ status: 200, body: '', headers: {
                 'content-type': 'video/mp4', 'content-length': '1234' } });
-            if (url === cinemeta + '/catalog/movie/top/skip=0.json')
-                return Promise.resolve({ status: 307, body: '', location: companion + '/top/catalog/movie/top/skip=0.json' });
+            if (url === cinemeta + '/catalog/movie/top.json')
+                return Promise.resolve({ status: 307, body: '', location: companion + '/top/catalog/movie/top.json' });
             if (url.startsWith(companion)) return Promise.resolve(reply({ metas: f.catalogMetas }));
             if (url === server + '/settings') return Promise.resolve(reply({ values: { serverVersion: '4.20.8' } }));
             if (url.startsWith(cinemeta + '/catalog/series/')) return Promise.resolve(reply({ metas: [metas.tt002] }));
@@ -225,10 +225,13 @@ function inspectionBounds() {
     const f = fixture(), http = f.host.http;
     let budget = 0;
     f.collection = [collection[0], collection[5], { transportUrl: 'https://slow.example/manifest.json',
-        manifest: Object.assign({}, keyedManifest, { id: 'slow', name: 'Slow' }) }];
+        manifest: Object.assign({}, keyedManifest, { id: 'slow', name: 'Slow' }) }, { transportUrl: 'https://lan.example/manifest.json',
+        manifest: Object.assign({}, keyedManifest, { id: 'lan', name: 'LAN' }) }];
     f.host.http = (url, request) => {
         if (url.startsWith('https://slow.example/')) return new Promise(() => undefined);
         if (url.startsWith(catalogues + '/catalog/')) return Promise.resolve({ status: 302, body: '', location: 'http://192.168.1.20:8080/top.json' });
+        // HTTPS does not make a local-network host one to grant unasked.
+        if (url.startsWith('https://lan.example/catalog/')) return Promise.resolve({ status: 302, body: '', location: 'https://192.168.1.20/top.json' });
         return http(url, request);
     };
     f.host.delay = milliseconds => {
@@ -244,6 +247,7 @@ function inspectionBounds() {
         }).then(() => {
             const configuration = f.events.find(event => event.type === 'configuration').payload;
             check(configuration.approvedOrigins.indexOf('http://192.168.1.20:8080') < 0, 'private-network host not trusted');
+            check(configuration.approvedOrigins.indexOf('https://192.168.1.20') < 0, 'private-network HTTPS host not trusted');
         });
 }
 
@@ -316,8 +320,8 @@ function libraryAndResume() {
         const libraries = source.libraries({}).items;
         equal(libraries[0], { id: libraryId, title: 'Stremio' }, 'one Stremio library first');
         equal(libraries.slice(1).map(entry => [entry.title, entry.collectionType, entry.placement]), [
-            ['Cinemeta · Popular · Movies', 'movies', 'home'], ['Popular · Series', 'tvshows', 'home'],
-            ['Keyed · Popular · Movies', 'movies', 'home'], ['New Shows', 'tvshows', 'home']], 'catalogues are titled Home rows');
+            ['Popular movies · Cinemeta', 'movies', 'home'], ['Popular series', 'tvshows', 'home'],
+            ['Popular movies · Keyed', 'movies', 'home'], ['New Shows', 'tvshows', 'home']], 'catalogues are titled Home rows');
         return page({ sortBy: 'SortName', sortOrder: 'Ascending' });
     }).then(ids => {
         equal(ids, ['tt002', 'tt001', 'tt003'], 'saved items only, by name');
@@ -525,8 +529,7 @@ function manualUnchanged() {
     const source = createSource({ addons: [{ url: cinemeta + '/manifest.json', manifest: cinemetaManifest }], approvedOrigins: [cinemeta] }, f.host);
     return flush().then(() => {
         check(!f.requests.some(entry => entry.url.startsWith(api)), 'manual mode never contacts Stremio accounts');
-        equal(source.libraries({}).items.map(entry => [entry.title, entry.placement]), [['Cinemeta · Popular', undefined],
-            ['Cinemeta · Popular', undefined]], 'manual catalogues stay libraries');
+        equal(source.libraries({}).items.map(entry => entry.placement), [undefined, undefined], 'manual catalogues stay libraries');
         equal(Object.keys(source.describe().capabilities).sort(), ['httpMetadata', 'originGrants', 'search'], 'no account offers');
         equal(source.configuration({}).mode, 'manual', 'manual settings screen');
         return source.resume({ limit: 10 }, f.host);
@@ -557,8 +560,8 @@ function realCollection() {
         check(nodes(configuration) < 5000 && JSON.stringify(configuration).length * 2 < 256 * 1024, 'configuration stays within Spool event bounds');
         const rows = createSource(configuration, f.host).libraries({}).items.map(entry => entry.title);
         check(rows.includes('RealDebrid · Other'), 'a catalogue without a "catalog" resource is a Home row, as in Stremio');
-        equal(rows.filter(title => /^Cinemeta|^Featured/.test(title)), ['Cinemeta · Popular · Movies', 'Cinemeta · Popular · Series',
-            'Featured · Movies', 'Featured · Series'], 'Cinemeta rows that need no genre or video list');
+        equal(rows.filter(title => /Cinemeta$|^Featured/.test(title)), ['Popular movies · Cinemeta', 'Popular series · Cinemeta',
+            'Featured movies', 'Featured series'], 'Cinemeta rows that need no genre or video list');
     });
 }
 
@@ -633,7 +636,7 @@ function playableItems() {
         return source.search({ query: 'film', limit: 10 }, f.host);
     }).then(page => {
         equal(playable(page), [['Beta Film', undefined], ['Anime Film', false]], 'a search result no stream add-on serves is a lookup');
-        const row = source.libraries({}).items.find(entry => entry.title === 'Cinemeta · Popular · Movies').id;
+        const row = source.libraries({}).items.find(entry => entry.title === 'Popular movies · Cinemeta').id;
         return source.browse({ parentId: row, limit: 10 }, f.host);
     }).then(page => {
         equal(playable(page), [['Beta Film', undefined], ['Plain Film', undefined], ['Anime Show', false]],
@@ -646,6 +649,11 @@ function playableItems() {
         return live(f, { addons: streamless });
     }).then(value => {
         source = value;
+        return source.resume({ limit: 10 }, f.host);
+    }).then(page => {
+        // The series' metadata is not loaded yet, so its episode is built from the library entry alone.
+        equal(page.items.map(entry => [entry.title, entry.playable]), [['Temporary Film', false], ['Episode 2', false],
+            ['Beta Film', false]], 'without a stream add-on, Continue Watching entries are lookups');
         return Promise.all([source.details({ itemId: film }, f.host), source.details({ itemId: show }, f.host),
             source.details({ itemId: episode }, f.host), source.browse({ parentId: libraryId, limit: 10 }, f.host)]);
     }).then(values => {
@@ -673,7 +681,7 @@ function homeRowsAndLibrary() {
     const catalogueRequests = () => f.requests.filter(entry => entry.url.startsWith(catalogues)).length;
     return live(f).then(value => {
         source = value;
-        row = source.libraries({}).items.find(entry => entry.title === 'Keyed · Popular · Movies').id;
+        row = source.libraries({}).items.find(entry => entry.title === 'Popular movies · Keyed').id;
         return Promise.all([source.latest({ parentId: row, limit: 20 }, f.host), source.latest({ parentId: row, limit: 120 }, f.host)]);
     }).then(results => {
         equal(results.map(result => result.items.map(entry => entry.title)), [['Keyed Film'], ['Keyed Film']], 'both Home requests answered');
@@ -696,6 +704,10 @@ function homeRowsAndLibrary() {
     }).then(() => {
         equal(f.logs.filter(entry => entry.message === 'Stremio operation failed').map(entry => entry.fields).pop(),
             { operation: 'latest', code: 'http_500', addon: 'Keyed' }, 'a failing Home row names its operation, add-on and code');
+        failing = false;
+        return source.latest({ parentId: row, limit: 20 }, f.host);
+    }).then(result => {
+        equal(result.items.map(entry => entry.title), ['Keyed Film'], 'a failed Home row is not kept: the next load asks again');
     });
 }
 

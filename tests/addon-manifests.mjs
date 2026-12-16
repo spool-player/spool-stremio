@@ -95,4 +95,10 @@ export const streamingCatalogs = { transportUrl: "https://7a82163c306e-stremio-n
 // AIOStreams | ElfHosted (base, unconfigured)
 export const aiostreams = { transportUrl: "https://aiostreams.elfhosted.com/stremio/manifest.json",
     manifest: {"id": "com.aiostreams.viren070", "name": "AIOStreams | ElfHosted", "version": "2.39.2", "types": [], "resources": [], "behaviorHints": {"configurable": true, "configurationRequired": true}, "catalogs": []} };
+// Classic Films 1900-1999 (public, a static GitHub Pages site: it serves files, so any other path is a 404).
+// Not in the account collection below; published on 2026-12-17.
+export const classics = { transportUrl: "https://lu70707.github.io/stremio-classics/manifest.json",
+    manifest: {"id": "com.lu70707.ia-classics", "name": "Classic Films 1900-1999", "version": "1.1.0", "types": ["movie"], "resources": ["catalog", "meta", "stream"], "idPrefixes": ["iaf-"], "catalogs": [
+        {"type": "movie", "id": "ia-classics", "name": "Classic Films 1900-1999", "extra": [{"name": "genre", "options": ["1910s", "1920s"]}, {"name": "skip"}]}
+    ]} };
 export const collection = [cinemeta, local, opensubtitlesLegacy, opensubtitlesV3, watchhub, youtube, publicDomainMovies, torrentio, torrentioDebrid, comet, mediafusion, tmdb, animeKitsu, streamingCatalogs, aiostreams];
