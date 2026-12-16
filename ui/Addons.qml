@@ -296,11 +296,16 @@ FocusScope {
         }
     }
     ScrollView {
+        id: signInView
         anchors.fill: parent
         contentWidth: availableWidth
+        contentHeight: signInColumn.implicitHeight + Metrics.pageMarginPx * 2
         visible: root.view === "signIn"
         ColumnLayout {
-            width: parent.width
+            id: signInColumn
+            x: (signInView.availableWidth - width) / 2
+            y: Metrics.pageMarginPx
+            width: Math.max(0, Math.min(signInView.availableWidth - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
             spacing: Metrics.scaled(12)
             AppText {
                 text: root.reconnecting ? "Sign in to Stremio again" : "Sign in to Stremio"
@@ -368,7 +373,6 @@ FocusScope {
             ActionButton {
                 id: urlsButton
                 text: "Use add-on URLs instead"
-                kind: "flat"
                 enabled: !root.busy
                 KeyNavigation.tab: emailField
                 KeyNavigation.backtab: signInButton
@@ -386,11 +390,16 @@ FocusScope {
         }
     }
     ScrollView {
+        id: accountView
         anchors.fill: parent
         contentWidth: availableWidth
+        contentHeight: accountColumn.implicitHeight + Metrics.pageMarginPx * 2
         visible: root.view === "account"
         ColumnLayout {
-            width: parent.width
+            id: accountColumn
+            x: (accountView.availableWidth - width) / 2
+            y: Metrics.pageMarginPx
+            width: Math.max(0, Math.min(accountView.availableWidth - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
             spacing: Metrics.scaled(12)
             AppText {
                 text: "Stremio account"
@@ -478,11 +487,16 @@ FocusScope {
         }
     }
     ScrollView {
+        id: manualView
         anchors.fill: parent
         contentWidth: availableWidth
+        contentHeight: manualColumn.implicitHeight + Metrics.pageMarginPx * 2
         visible: root.view === "manual"
         ColumnLayout {
-            width: parent.width
+            id: manualColumn
+            x: (manualView.availableWidth - width) / 2
+            y: Metrics.pageMarginPx
+            width: Math.max(0, Math.min(manualView.availableWidth - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
             spacing: Metrics.scaled(12)
             AppText {
                 text: root.provider && root.provider.role === "settings" ? "Manage Stremio add-ons" :
@@ -497,7 +511,6 @@ FocusScope {
             }
             ActionButton {
                 text: "Sign in with a Stremio account instead"
-                kind: "flat"
                 visible: root.provider && root.provider.role === "login"
                 enabled: !root.busy
                 onClicked: {
