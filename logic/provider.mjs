@@ -458,9 +458,10 @@ function logSkipped(host, found) {
 // Home rows show library titles verbatim, so each names its type unless the catalogue already does: "Popular movies".
 function catalogTitle(catalog) {
     const name = words(catalog.name) || catalog.id;
-    const pattern = typeWords[catalog.type];
-    if (pattern ? pattern.test(name) : name.toLowerCase().indexOf(catalog.type.toLowerCase()) >= 0) return name;
-    return typeNouns[catalog.type] ? name + ' ' + typeNouns[catalog.type]
+    // Any identifier is a catalogue type, "toString" included: only the tables' own entries count.
+    const known = Object.prototype.hasOwnProperty.call(typeNouns, catalog.type);
+    if (known ? typeWords[catalog.type].test(name) : name.toLowerCase().indexOf(catalog.type.toLowerCase()) >= 0) return name;
+    return known ? name + ' ' + typeNouns[catalog.type]
         : name + ' · ' + catalog.type.charAt(0).toUpperCase() + catalog.type.slice(1);
 }
 // The add-on follows what the row lists, which then survives a shortened title; a catalogue named after its add-on

@@ -96,10 +96,14 @@ function staticHostCatalogue() {
 // Without an account every catalogue is a library. Titles lead with what the row lists, name its type unless the
 // catalogue already does, and name a catalogue's add-on once.
 function rowTitles() {
+    // Any identifier is a valid catalogue type, including names Object.prototype holds.
+    const odd = { id: 'odd', name: 'Odd', types: ['toString', 'constructor'], resources: ['catalog'], catalogs: [
+        { type: 'toString', id: 'list', name: 'List' }, { type: 'constructor', id: 'shelf', name: 'Shelf' }] };
     const source = createSource({ addons: [{ url: 'https://cinemeta.example/manifest.json', manifest: real.cinemeta.manifest },
-        classicsAddon()], approvedOrigins: [] }, staticHost().host);
+        classicsAddon(), { url: 'https://odd.example/manifest.json', manifest: odd }], approvedOrigins: [] }, staticHost().host);
     equal(source.libraries({}).items.map(entry => entry.title), ['Popular movies · Cinemeta', 'Popular series · Cinemeta',
-        'Featured movies · Cinemeta', 'Featured series · Cinemeta', 'Classic Films 1900-1999'], 'manual library titles');
+        'Featured movies · Cinemeta', 'Featured series · Cinemeta', 'Classic Films 1900-1999', 'List · ToString · Odd',
+        'Shelf · Constructor · Odd'], 'manual library titles');
 }
 
 export function runCatalogueContract() {
