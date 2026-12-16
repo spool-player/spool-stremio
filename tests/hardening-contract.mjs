@@ -134,8 +134,10 @@ function redirectConsent() {
 function redirectingAddon() {
     const front = 'https://front.example', back = 'https://back.example', film = JSON.stringify(['movie', 'tt001']);
     const archive = { id: 'archive', name: 'Archive', types: ['movie'], resources: ['stream'], idPrefixes: ['tt'], catalogs: [] };
-    let target = back;
+    let target = back, catalogue = null;
     const { host, requests } = fixture(url => {
+        if (catalogue && url === front + manifestPath) return reply(catalogue);
+        if (catalogue && url.startsWith(front + '/' + secret + '/catalog/')) return redirect(target + '/catalog.json');
         if (url.startsWith(front + '/')) return redirect(target + url.slice(front.length));
         if (url === back + manifestPath) return reply(archive);
         if (url.startsWith(back + '/' + secret + '/stream/')) return reply({ streams: [{ name: 'Archive film', url: media + '/film.mp4' }] });
@@ -167,13 +169,33 @@ function redirectingAddon() {
     }).then(rows => {
         equal(rows, [['Archive film', 'HTTP', false, '', undefined]], 'once allowed, the add-on lists its streams');
         equal(source.configuration({}).connections, [], 'and the connection is no longer waiting');
-        target = 'http://192.168.1.20';
-        source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
+        // Plain HTTP, local-network addresses and names, carrier-grade NAT and 0.0.0.0 are never offered.
+        return sequence(['http://192.168.1.20', 'https://192.168.1.20', 'https://[fd00::1]', 'https://[::]', 'https://[::ffff:c0a8:114]',
+            'https://0.0.0.0', 'https://100.64.0.10',
+            'https://nas.local', 'https://media.home.arpa', 'https://router.lan', 'https://db.internal'], value => {
+            target = value;
+            source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
+            return rejects(() => source.streams({ itemId: film }, host), 'redirect_origin_not_allowed').then(() => {
+                equal(source.configuration({}).connections, [], value + ' is not offered');
+                return rejects(() => createSource({}, host).inspectConnections(setup, host), 'redirect_origin_not_allowed');
+            });
+        });
+    }).then(() => {
+        // An account's settings list such a host for consent, as before; the picker does not offer it.
+        source = createSource({ account: { authKey: 'session', user: 'viewer' }, addons: [{ url: front + manifestPath, manifest: archive }],
+            approvedOrigins: [front] }, host);
         return rejects(() => source.streams({ itemId: film }, host), 'redirect_origin_not_allowed');
     }).then(() => {
-        equal(source.configuration({}).connections, [], 'a local-network destination is not offered');
-        return rejects(() => createSource({}, host).inspectConnections(setup, host), 'redirect_origin_not_allowed');
-    });
+        equal(source.configuration({}).connections, ['https://db.internal'], 'account settings still list it');
+        // A first catalogue's companion host is offered on the same terms.
+        catalogue = Object.assign({}, archive, { resources: ['catalog', 'stream'], catalogs: [{ type: 'movie', id: 'top' }] });
+        target = 'http://192.168.1.20';
+        return createSource({}, host).inspectConnections(setup, host);
+    }).then(result => {
+        equal(result.origins, [], 'a local-network companion catalogue host is not offered');
+        target = 'https://catalogues.example';
+        return createSource({}, host).inspectConnections(setup, host);
+    }).then(result => equal(result.origins, ['https://catalogues.example'], 'an HTTPS companion catalogue host is'));
 }
 
 function serverSettings() {

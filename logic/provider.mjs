@@ -244,8 +244,15 @@ function redirectUrl(url, location) {
     try { return parseUrl(destination); } catch (_) { fail('invalid_redirect'); }
 }
 // Spool may ask for a redirect host by name only when it is HTTPS outside the local network: an add-on must not be
-// able to steer requests to plain HTTP or into the viewer's network.
-function consentable(destination) { return destination.origin.startsWith('https://') && !destination.local; }
+// able to steer requests to plain HTTP or into the viewer's network. Stricter than parseUrl's local, which decides
+// where plain HTTP is allowed: names that only resolve inside a network, 0.0.0.0/8, [::], IPv4-mapped IPv6 and
+// carrier-grade NAT count too.
+function consentable(destination) {
+    const host = destination.origin.slice('https://'.length).replace(/:\d+$/, '').replace(/\.$/, '');
+    return destination.origin.startsWith('https://') && !destination.local
+        && !/(^|\.)(local|localhost|internal|lan|home\.arpa)$/.test(host) && !/^\[::(ffff:.*)?\]$/.test(host)
+        && !/^(0|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(host);
+}
 function request(host, url, options) {
     return Promise.resolve().then(() => host.http(url, options)).then(response => {
         if (!object(response) || !Number.isInteger(response.status) || response.status < 100 || response.status > 599)
@@ -551,8 +558,9 @@ export function createSource(configuration, sourceHost) {
             approvedOrigins: value.approvedOrigins, mediaOrigins: value.mediaOrigins, artworkOrigins: value.artworkOrigins,
             skipped: value.skipped };
     }
-    // A host an add-on redirected to waits for the viewer's consent. An account's add-ons may lead to any host it
-    // consents to (its settings ask); add-ons set up by URL only to HTTPS hosts outside the local network.
+    // A host an add-on redirected to waits for the viewer's consent. An account's settings list any such host, as
+    // they always have; add-ons set up by URL, and the stream picker in either mode, only offer HTTPS hosts outside
+    // the local network.
     function block(destination) {
         const origin = destination.origin;
         if (config.approvedOrigins.includes(origin) || !config.account && !consentable(destination)) return false;
@@ -566,7 +574,7 @@ export function createSource(configuration, sourceHost) {
         current(snapshot);
         const allowed = snapshot.approvedOrigins.concat(parseUrl(addon.url).origin);
         return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed, 0, destination => {
-            if (block(destination) && waiting) waiting(destination.origin);
+            if (block(destination) && waiting && consentable(destination)) waiting(destination.origin);
         }).then(response => {
             current(snapshot);
             return response;
@@ -1323,7 +1331,7 @@ export function createSource(configuration, sourceHost) {
                 addons.push({ name: valid.name, resources: valid.resources.map(entry => typeof entry === 'string' ? entry : entry.name) });
                 const catalog = firstCatalog(valid);
                 if (catalog) return companion(host, catalogProbe({ url: url }, catalog), allowed, 0).then(origin => {
-                    if (origin && origins.indexOf(origin) < 0) {
+                    if (origin && consentable(parseUrl(origin)) && origins.indexOf(origin) < 0) {
                         origins.push(origin);
                         connections.push({ origin: origin, addon: manifest.name, purpose: 'Companion catalogue' });
                     }
