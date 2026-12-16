@@ -6,6 +6,17 @@ const infoHash = /^[a-f0-9]{40}$/i;
 const hostErrors = new Set(['network_error', 'request_timeout', 'operation_timeout', 'cancelled',
     'action_cancelled', 'operation_cancelled', 'origin_denied', 'request_denied', 'request_limit', 'response_limit',
     'method_denied', 'header_denied', 'unsupported_capability', 'account_locked']);
+// Stremio account mode. api.strem.io is a manifest origin, so sign-in needs no grant.
+const api = 'https://api.strem.io/api/';
+const libraryId = 'library';
+const accountAddonLimit = 32, catalogueLimit = 96, companionLimit = 16, artworkOriginLimit = 16, libraryLimit = 10000;
+// Spool drops configuration events above 5000 nodes or 256 KiB; leave room for the other keys.
+const addonNodes = 4000, addonBytes = 192 * 1024;
+const ticksPerMs = 10000, progressWriteMs = 60000, libraryTtlMs = 30000;
+// Companion probing stops well inside Spool's 15 s operation deadline.
+const inspectMs = 8000;
+const typeLabels = { movie: 'Movies', series: 'Series', channel: 'Channels', tv: 'TV' };
+const typeWords = { movie: /\b(movies?|films?)\b/i, series: /\b(series|shows?|tv)\b/i, channel: /\bchannels?\b/i, tv: /\btv\b/i };
 function fail(code) { throw new Error(code); }
 function cancelled(error) { return ['cancelled', 'action_cancelled', 'operation_cancelled', 'operation_timeout'].includes(error.message); }
 function object(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
@@ -87,6 +98,14 @@ function manifestUrl(value) {
     if (url.query || !url.path.endsWith('/manifest.json')) fail('invalid_manifest_url');
     return url.url;
 }
+// Account transport URLs may carry configuration in a query; stremio-core keeps it after each resource path.
+function accountManifestUrl(value) {
+    const url = parseUrl(value);
+    if (!url.path.endsWith('/manifest.json')) fail('invalid_manifest_url');
+    return url.url;
+}
+function addonOrigin(addon) { return parseUrl(addon.url).origin; }
+function unique(values) { return values.filter((value, index) => values.indexOf(value) === index); }
 function serverUrl(value) {
     if (value === undefined || typeof value === 'string' && !value.trim()) return '';
     const url = parseUrl(value);
@@ -176,9 +195,41 @@ function validateManifest(manifest) {
     });
     return manifest;
 }
+// Persist only what requests use: option lists, artwork and descriptions can push a configuration
+// event past Spool's bounds, which then drops it. Uncallable catalogues are left out.
+function compactManifest(manifest) {
+    const resources = manifest.resources.filter(entry => ['catalog', 'meta', 'stream', 'subtitles']
+        .includes(typeof entry === 'string' ? entry : entry.name)).map(entry => typeof entry === 'string' ? entry
+        : Object.assign({ name: entry.name }, entry.types ? { types: entry.types } : {}, entry.idPrefixes ? { idPrefixes: entry.idPrefixes } : {}));
+    const result = { id: manifest.id, name: manifest.name, types: manifest.types, resources: resources,
+        catalogs: (manifest.catalogs || []).filter(catalog => catalogResource(manifest, catalog)
+            && extras(catalog).every(extra => !extra.isRequired || extra.name === 'skip' || extra.name === 'search')).map(catalog => {
+            const fields = extras(catalog), entry = { type: catalog.type, id: catalog.id };
+            const required = fields.filter(extra => extra.isRequired).map(extra => extra.name);
+            if (words(catalog.name)) entry.name = catalog.name;
+            if (fields.length) entry.extraSupported = fields.map(extra => extra.name);
+            if (required.length) entry.extraRequired = required;
+            return entry;
+        }) };
+    if (manifest.idPrefixes) result.idPrefixes = manifest.idPrefixes;
+    return result;
+}
+// Counted the way Spool bounds event payloads: every value is a node, strings and keys are UTF-16.
+function measure(value, total) {
+    total.nodes += 1;
+    if (typeof value === 'string') total.bytes += value.length * 2;
+    else if (Array.isArray(value)) value.forEach(entry => measure(entry, total));
+    else if (object(value)) Object.keys(value).forEach(name => {
+        total.bytes += name.length * 2;
+        measure(value[name], total);
+    });
+    return total;
+}
 function endpoint(addon, resource, type, id, extra) {
-    return addon.url.slice(0, -'manifest.json'.length) + [resource, type, id].map(encodeURIComponent).join('/')
-        + (extra ? '/' + extra : '') + '.json';
+    const query = addon.url.indexOf('?');
+    const base = query < 0 ? addon.url : addon.url.slice(0, query);
+    return base.slice(0, -'manifest.json'.length) + [resource, type, id].map(encodeURIComponent).join('/')
+        + (extra ? '/' + extra : '') + '.json' + (query < 0 ? '' : addon.url.slice(query));
 }
 function redirectUrl(url, location) {
     if (typeof location !== 'string' || !location || /[\u0000-\u0020\u007f\\#]/.test(location)) fail('invalid_redirect');
@@ -203,14 +254,17 @@ function isRedirect(status) { return [301, 302, 303, 307, 308].includes(status);
 function successful(response) {
     if (response.status < 200 || response.status >= 300) fail('http_' + response.status);
 }
-function json(host, url, options, allowed, redirects) {
+function json(host, url, options, allowed, redirects, blocked) {
     return request(host, url, options).then(response => {
         if (isRedirect(response.status)) {
             if (!allowed) fail('redirect_not_allowed');
             if ((redirects || 0) >= 3) fail('redirect_limit');
             const destination = redirectUrl(url, response.location);
-            if (!allowed.includes(destination.origin)) fail('redirect_origin_not_allowed');
-            return json(host, destination.url, options, allowed, (redirects || 0) + 1);
+            if (!allowed.includes(destination.origin)) {
+                if (blocked) blocked(destination.origin);
+                fail('redirect_origin_not_allowed');
+            }
+            return json(host, destination.url, options, allowed, (redirects || 0) + 1, blocked);
         }
         successful(response);
         let result;
@@ -254,31 +308,181 @@ function streamHeaders(hints) {
     return headers;
 }
 function log(host, level, message, fields) { host.log(level, message, fields); }
+function firstCatalog(manifest) {
+    return (manifest.catalogs || []).find(entry => catalogResource(manifest, entry)
+        && !extras(entry).some(extra => extra.isRequired && extra.name !== 'skip'));
+}
+function catalogProbe(addon, catalog) {
+    return endpoint(addon, 'catalog', catalog.type, catalog.id, extras(catalog).some(extra => extra.name === 'skip') ? 'skip=0' : '');
+}
+// Follows redirects within allowed origins and names the first destination outside them, uncontacted.
+function companion(host, url, allowed, depth) {
+    return request(host, url).then(response => {
+        if (!isRedirect(response.status)) return undefined;
+        if (depth >= 3) fail('redirect_limit');
+        const target = redirectUrl(url, response.location);
+        return allowed.includes(target.origin) ? companion(host, target.url, allowed, depth + 1) : target.origin;
+    });
+}
+function pool(values, size, run) {
+    let next = 0;
+    function worker() {
+        if (next >= values.length) return Promise.resolve();
+        const value = values[next++];
+        return Promise.resolve().then(() => run(value)).then(worker);
+    }
+    return Promise.all(Array.from({ length: Math.min(size, values.length) }, worker));
+}
+// Stremio answers {result} or {error:{code,message}}; messages never leave this function.
+function apiError(error) {
+    const message = typeof error.message === 'string' ? error.message : '';
+    if (error.code === 1 || /session does not exist/i.test(message)) return 'http_401';
+    if (error.wrongPass === true || error.code === 3 || /wrong passphrase|user not found/i.test(message)) return 'wrong_credentials';
+    return 'stremio_error';
+}
+function apiCall(host, method, body) {
+    return request(host, api + method, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) }).then(response => {
+        let payload;
+        try { payload = JSON.parse(response.body); } catch (_) { payload = undefined; }
+        if (object(payload) && object(payload.error)) fail(apiError(payload.error));
+        if (isRedirect(response.status)) fail('redirect_not_allowed');
+        successful(response);
+        if (!object(payload) || !Object.prototype.hasOwnProperty.call(payload, 'result')) fail('invalid_response');
+        return payload.result;
+    });
+}
+// The account's add-ons in its order, minus those Spool cannot use, bounded to fit a configuration event.
+function collectionAddons(result) {
+    if (!object(result) || !Array.isArray(result.addons)) fail('invalid_response');
+    const addons = [], seen = new Set(), size = { nodes: 0, bytes: 0 };
+    let skipped = 0, catalogues = 0;
+    result.addons.forEach(descriptor => {
+        let addon;
+        try {
+            if (!object(descriptor) || !object(descriptor.manifest) || descriptor.manifest.id === 'org.stremio.local') fail('unusable');
+            const url = accountManifestUrl(descriptor.transportUrl);
+            if (seen.has(url) || /\/local-addon\/manifest\.json$/.test(parseUrl(url).path)) fail('unusable');
+            addon = { url: url, manifest: compactManifest(validateManifest(descriptor.manifest)) };
+        } catch (_) {
+            ++skipped;
+            return;
+        }
+        addon.manifest.catalogs = addon.manifest.catalogs.slice(0, Math.max(0, catalogueLimit - catalogues));
+        const total = measure(addon, { nodes: size.nodes, bytes: size.bytes });
+        if (addons.length >= accountAddonLimit || total.nodes > addonNodes || total.bytes > addonBytes) {
+            ++skipped;
+            return;
+        }
+        seen.add(addon.url);
+        catalogues += addon.manifest.catalogs.length;
+        size.nodes = total.nodes;
+        size.bytes = total.bytes;
+        addons.push(addon);
+    });
+    return { addons: addons, skipped: skipped };
+}
+// Home rows show library titles verbatim, so each names its type unless the catalogue already does.
+function catalogTitle(catalog) {
+    const name = words(catalog.name) || catalog.id;
+    const label = typeLabels[catalog.type] || catalog.type.charAt(0).toUpperCase() + catalog.type.slice(1);
+    const pattern = typeWords[catalog.type];
+    return (pattern ? pattern.test(name) : name.toLowerCase().indexOf(catalog.type.toLowerCase()) >= 0) ? name : name + ' · ' + label;
+}
+function milliseconds(value) { return Number.isSafeInteger(value) && value > 0 ? value : 0; }
+function ticks(value) {
+    const result = milliseconds(value) * ticksPerMs;
+    return Number.isSafeInteger(result) && result > 0 ? result : undefined;
+}
+function positionMs(value) {
+    if (Number.isSafeInteger(value) && value >= 0) return Math.floor(value / ticksPerMs);
+    if (typeof value !== 'string' || !/^\d{1,19}$/.test(value)) fail('invalid_position');
+    const result = value.length > 4 ? Number(value.slice(0, -4)) : 0;
+    if (!Number.isSafeInteger(result)) fail('invalid_position');
+    return result;
+}
+function time(value) {
+    const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+function isoDate(value) { return time(value) ? value : undefined; }
+function libraryRecord(value) {
+    return object(value) && identifier(value._id) && value._id.length <= 512 && identifier(value.type) && value.type.length <= 64
+        && typeof value.name === 'string' && object(value.state) ? value : undefined;
+}
+function watched(record) { return milliseconds(record.state.timesWatched) > 0 || milliseconds(record.state.flaggedWatched) > 0; }
+function itemTypes(value) {
+    if (typeof value === 'string') return value.split(',').map(entry => entry.trim()).filter(entry => entry);
+    return Array.isArray(value) ? value.filter(entry => typeof entry === 'string') : [];
+}
+// A Spool item ID as the Stremio library entry it belongs to: episodes record on their series.
+// stremio-core's LibraryItem state; datastorePut replaces whole items, so writes always send every field.
+function blankState() {
+    return { lastWatched: null, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0, flaggedWatched: 0,
+        duration: 0, video_id: null, watched: null, noNotif: false };
+}
+function libraryTarget(itemId) {
+    const parts = unpack(itemId, 2);
+    const target = parts.length === 3 ? { id: parts[2], type: 'series', video: parts[1] } : { id: parts[1], type: parts[0] };
+    if (!/^[a-z0-9_-]{1,64}$/i.test(target.type)) fail('invalid_item_id');
+    return target;
+}
 
 export function createSource(configuration, sourceHost) {
-    const stored = object(configuration) ? configuration : {};
-    const addons = [], approvedOrigins = [];
+    const given = object(configuration) ? configuration : {};
+    // A reconnect draft carries the saved account privately; it signs in again rather than reusing it.
+    const draft = object(given.setupContext);
+    const stored = object(given.setupAccount) ? given.setupAccount : given;
+    const saved = object(stored.account) && words(stored.account.authKey) && stored.account.authKey.length <= 1024
+        && identifier(stored.account.user) ? { authKey: stored.account.authKey, user: stored.account.user,
+            email: typeof stored.account.email === 'string' ? stored.account.email.slice(0, 320) : '' } : null;
+    function addonList(values) {
+        const result = [];
+        if (Array.isArray(values)) values.slice(0, saved ? accountAddonLimit : 8).forEach(addon => {
+            try {
+                const url = saved ? accountManifestUrl(addon.url) : manifestUrl(addon.url);
+                if (!result.some(entry => entry.url === url))
+                    result.push({ url: url, manifest: compactManifest(validateManifest(addon.manifest)) });
+            } catch (_) { }
+        });
+        return result;
+    }
+    function originList(values, limit) {
+        const result = [];
+        if (Array.isArray(values)) values.forEach(value => {
+            try { result.push(originUrl(value)); } catch (_) { }
+        });
+        return unique(result).slice(0, limit);
+    }
     let server = '';
-    if (Array.isArray(stored.addons)) stored.addons.slice(0, 8).forEach(addon => {
-        try {
-            const url = manifestUrl(addon.url);
-            if (!addons.some(entry => entry.url === url)) addons.push({ url: url, manifest: validateManifest(addon.manifest) });
-        } catch (_) { }
-    });
-    if (Array.isArray(stored.approvedOrigins)) stored.approvedOrigins.forEach(value => {
-        try { approvedOrigins.push(originUrl(value)); } catch (_) { }
-    });
     try { server = serverUrl(stored.server); } catch (_) { }
-    let config = { addons: addons, server: server, approvedOrigins: Array.from(new Set(approvedOrigins)) };
+    let config = { addons: addonList(stored.addons), server: server, approvedOrigins: originList(stored.approvedOrigins),
+        account: draft ? null : saved, pendingAddons: saved ? addonList(stored.pendingAddons) : [],
+        mediaOrigins: saved ? originList(stored.mediaOrigins) : [],
+        artworkOrigins: saved ? originList(stored.artworkOrigins, artworkOriginLimit) : [],
+        skipped: saved && Number.isSafeInteger(stored.skipped) && stored.skipped >= 0 ? stored.skipped : 0 };
     const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map();
-    let streamGeneration = 0, setupGeneration = 0;
+    const writes = new Map(), reports = new Map();
+    let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false;
+    let library = { account: null, items: undefined, fetched: 0, pending: undefined };
     function current(snapshot) {
         if (config !== snapshot) fail('configuration_changed');
+    }
+    // What Spool keeps privately. Manual mode keeps its original shape.
+    function persisted(value) {
+        if (!value.account) return { account: null, addons: value.addons, server: value.server, approvedOrigins: value.approvedOrigins };
+        return { account: value.account, addons: value.addons, pendingAddons: value.pendingAddons, server: value.server,
+            approvedOrigins: value.approvedOrigins, mediaOrigins: value.mediaOrigins, artworkOrigins: value.artworkOrigins,
+            skipped: value.skipped };
+    }
+    function block(origin) {
+        if (config.account && !config.approvedOrigins.includes(origin) && !blocked.includes(origin) && blocked.length < companionLimit)
+            blocked = blocked.concat(origin);
     }
     function addonJson(host, addon, resource, type, id, extra, snapshot) {
         current(snapshot);
         const allowed = snapshot.approvedOrigins.concat(parseUrl(addon.url).origin);
-        return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed).then(response => {
+        return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed, 0, block).then(response => {
             current(snapshot);
             return response;
         });
@@ -309,14 +513,30 @@ export function createSource(configuration, sourceHost) {
         cache.set(id, entry);
         return entry.pending;
     }
+    // Account mode trusts add-on hosts for requests, never for media: each media host needs consent once.
     function approved(url) {
-        try { return config.approvedOrigins.indexOf(parseUrl(url).origin) >= 0; } catch (_) { return false; }
-    }
-    function image(url) {
         try {
-            const parsed = parseUrl(url);
-            return config.approvedOrigins.includes(parsed.origin) ? parsed.url : undefined;
-        } catch (_) { return undefined; }
+            const origin = parseUrl(url).origin;
+            if (!config.account) return config.approvedOrigins.indexOf(origin) >= 0;
+            return config.mediaOrigins.includes(origin) || !!config.server && parseUrl(config.server).origin === origin;
+        } catch (_) { return false; }
+    }
+    // Spool fetches artwork itself, outside account grants. An account approves the HTTPS artwork
+    // hosts its add-ons and library use, up to a bound; other hosts and manual mode stay omitted.
+    function image(url) {
+        let parsed;
+        try { parsed = parseUrl(url); } catch (_) { return undefined; }
+        if (config.approvedOrigins.includes(parsed.origin) || config.artworkOrigins.includes(parsed.origin)) return parsed.url;
+        if (!config.account || !parsed.origin.startsWith('https://') || config.artworkOrigins.length >= artworkOriginLimit) return undefined;
+        config.artworkOrigins = config.artworkOrigins.concat(parsed.origin);
+        if (!artworkSave) {
+            artworkSave = true;
+            Promise.resolve().then(() => {
+                artworkSave = false;
+                if (config.account) sourceHost.emit('configuration', { artworkOrigins: config.artworkOrigins });
+            });
+        }
+        return parsed.url;
     }
     function item(meta, type) {
         if (!object(meta) || !identifier(meta.id)) return undefined;
@@ -331,6 +551,8 @@ export function createSource(configuration, sourceHost) {
         if (year > 1800 && year < 3000) result.year = year;
         const rating = typeof meta.imdbRating === 'number' || words(meta.imdbRating) ? Number(meta.imdbRating) : 0;
         if (rating > 0 && rating <= 10) result.communityRating = rating;
+        const runtime = words(meta.runtime) && /^(\d{1,4})\s*min/i.exec(meta.runtime.trim());
+        if (runtime && Number(runtime[1]) > 0) result.runtimeTicks = Number(runtime[1]) * 60000 * ticksPerMs;
         return result;
     }
     function catalogs(search) {
@@ -348,12 +570,20 @@ export function createSource(configuration, sourceHost) {
         const declared = sourceHost.capabilities || {}, offers = {};
         if (declared.originGrants === true) offers.originGrants = true;
         if (declared.httpMetadata === true) offers.httpMetadata = true;
+        if (config.account && declared.userState === true) offers.userState = true;
+        if (config.account && declared.reporting === true) offers.reporting = true;
         if (declared.search === true && catalogs(true).length) offers.search = true;
         if (declared.downloads === true && config.addons.some(addon => addon.manifest.resources.some(resource =>
             (typeof resource === 'string' ? resource : resource.name) === 'stream'))) offers.downloads = true;
         return offers;
     }
-    function catalogId(row) { return key([String(config.addons.indexOf(row.addon)), row.catalog.type, row.catalog.id]); }
+    // Account add-ons change remotely, so their rows keep IDs by add-on rather than position.
+    function catalogId(row) {
+        const index = config.addons.indexOf(row.addon);
+        if (!config.account) return key([String(index), row.catalog.type, row.catalog.id]);
+        const twins = config.addons.slice(0, index).filter(addon => addon.manifest.id === row.addon.manifest.id).length;
+        return key([row.addon.manifest.id + (twins ? '#' + twins : ''), row.catalog.type, row.catalog.id]);
+    }
     function catalogPage(args, host, search) {
         const snapshot = config;
         const all = catalogs(search);
@@ -638,9 +868,231 @@ export function createSource(configuration, sourceHost) {
             });
         });
     }
+    function reset() {
+        streams.clear();
+        torrents.clear();
+        torrentCreates.clear();
+        metadata.clear();
+    }
+    function announce() {
+        sourceHost.emit('configuration', persisted(config));
+        sourceHost.emit('capabilitiesChanged', { capabilities: capabilities() });
+        sourceHost.emit('changed', {});
+    }
+    function network(host) { return sourceHost.http ? sourceHost : host; }
+    function defined(target, values) {
+        Object.keys(values).forEach(name => { if (values[name] !== undefined) target[name] = values[name]; });
+        return target;
+    }
+    // What the account screen may show: no credentials or add-on URLs, which can embed private keys.
+    function summary() {
+        const describe = addon => ({ name: addon.manifest.name, origin: addonOrigin(addon) });
+        return { mode: 'account', email: config.account.email, server: config.server, addons: config.addons.map(describe),
+            pending: config.pendingAddons.map(describe), connections: blocked.slice(), skipped: config.skipped };
+    }
+    // Add-ons whose host this account has not granted wait as pending: only the host may grant it.
+    function refresh(host) {
+        const snapshot = config;
+        if (!snapshot.account) fail('sign_in_required');
+        return apiCall(host, 'addonCollectionGet', { type: 'AddonCollectionGet', authKey: snapshot.account.authKey, update: true })
+            .then(result => {
+                current(snapshot);
+                const found = collectionAddons(result);
+                const ready = found.addons.filter(addon => snapshot.approvedOrigins.includes(addonOrigin(addon)));
+                const pending = found.addons.filter(addon => ready.indexOf(addon) < 0);
+                if (JSON.stringify([ready, pending, found.skipped])
+                    === JSON.stringify([snapshot.addons, snapshot.pendingAddons, snapshot.skipped])) return false;
+                config = Object.assign({}, snapshot, { addons: ready, pendingAddons: pending, skipped: found.skipped });
+                reset();
+                announce();
+                log(host, 'info', 'Stremio add-ons changed', { addons: ready.length, pending: pending.length, skipped: found.skipped });
+                return true;
+            });
+    }
+    function libraryItems(host, fresh) {
+        const session = config.account;
+        if (!session) fail('sign_in_required');
+        if (library.account !== session) library = { account: session, items: undefined, fetched: 0, pending: undefined };
+        const state = library;
+        if (state.pending) return state.pending;
+        if (state.items && !fresh && Date.now() - state.fetched < libraryTtlMs) return Promise.resolve(state.items);
+        state.pending = apiCall(network(host), 'datastoreGet', { authKey: session.authKey, collection: 'libraryItem', ids: [], all: true })
+            .then(result => {
+                if (!Array.isArray(result)) fail('invalid_response');
+                const items = new Map();
+                result.slice(0, libraryLimit).forEach(value => {
+                    if (libraryRecord(value)) items.set(value._id, value);
+                });
+                state.items = items;
+                state.fetched = Date.now();
+                state.pending = undefined;
+                return items;
+            }, error => {
+                state.pending = undefined;
+                throw error;
+            });
+        return state.pending;
+    }
+    function libraryEntry(record) {
+        const state = record.state;
+        const result = defined({ id: key([record.type, record._id]), title: words(record.name) || record._id, type: seriesType(record.type),
+            favorite: !record.removed && !record.temp }, { posterTag: image(record.poster), runtimeTicks: ticks(state.duration),
+            datePlayed: isoDate(state.lastWatched), dateCreated: isoDate(record._ctime) });
+        // A series' position and watch count belong to its last episode, not the whole series.
+        if (record.type !== 'series')
+            defined(result, { played: watched(record), playCount: milliseconds(state.timesWatched), resumeTicks: ticks(state.timeOffset) });
+        return result;
+    }
+    function cachedMeta(type, id) {
+        const entry = metadata.get(key([type, id]));
+        return entry && entry.value;
+    }
+    function resumeEntry(record) {
+        const state = record.state, parent = cachedMeta(record.type, record._id);
+        const progress = { resumeTicks: ticks(state.timeOffset), runtimeTicks: ticks(state.duration), datePlayed: isoDate(state.lastWatched) };
+        if (record.type === 'series' && identifier(state.video_id)) {
+            const parentId = key(['series', record._id]);
+            const video = parent && episodesOf(parent).find(entry => entry.id === state.video_id);
+            const numbers = /:(\d{1,6}):(\d{1,6})$/.exec(state.video_id);
+            const season = numbers ? episodeNumber(numbers[1]) : undefined, episode = numbers ? episodeNumber(numbers[2]) : undefined;
+            const entry = video ? episodeItem(video, parent, parentId) : defined({ id: key(['series', state.video_id, record._id]),
+                title: episode === undefined ? 'Episode' : 'Episode ' + episode, type: 'Episode', seriesId: parentId,
+                seriesName: words(record.name) || record._id }, { season: season, episode: episode,
+                seasonId: season === undefined ? undefined : key([parentId, String(season)]) });
+            return defined(entry, Object.assign({ seriesPosterTag: image(record.poster), posterTag: entry.posterTag || image(record.poster) }, progress));
+        }
+        const result = libraryEntry(record), rich = parent && item(parent, record.type);
+        if (rich) defined(result, { overview: rich.overview || undefined, backdropTag: rich.backdropTag, logoTag: rich.logoTag,
+            year: rich.year, communityRating: rich.communityRating, runtimeTicks: result.runtimeTicks ? undefined : rich.runtimeTicks });
+        return defined(result, progress);
+    }
+    function libraryPage(args, host) {
+        return libraryItems(host).then(items => {
+            const filters = object(args.filters) ? args.filters : {};
+            const types = itemTypes(filters.includeItemTypes), flags = itemTypes(filters.filters);
+            const field = ['DatePlayed', 'SeriesDatePlayed'].includes(args.sortBy) ? record => time(record.state.lastWatched)
+                : args.sortBy === 'DateCreated' ? record => time(record._ctime)
+                    : args.sortBy === 'PlayCount' ? record => milliseconds(record.state.timesWatched) : null;
+            const direction = (args.sortOrder ? args.sortOrder === 'Descending' : !!field) ? -1 : 1;
+            const rows = [];
+            items.forEach(record => {
+                if (record.removed || record.temp || types.length && !types.includes(seriesType(record.type))
+                    || flags.includes('IsPlayed') && !watched(record) || flags.includes('IsUnplayed') && watched(record)
+                    || flags.includes('IsResumable') && !milliseconds(record.state.timeOffset)) return;
+                rows.push({ record: record, value: field ? field(record) : 0, name: (words(record.name) || record._id).toLowerCase() });
+            });
+            rows.sort((a, b) => (a.value - b.value) * direction || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0) * (field ? 1 : direction)
+                || (a.record._id < b.record._id ? -1 : a.record._id > b.record._id ? 1 : 0));
+            return localPage(rows, args, row => libraryEntry(row.record));
+        });
+    }
+    function withLibrary(value, itemId, host) {
+        let target;
+        try { target = libraryTarget(itemId); } catch (_) { return Promise.resolve(value); }
+        if (!config.account || !value) return Promise.resolve(value);
+        return libraryItems(host).then(items => {
+            const record = items.get(target.id);
+            if (!record || record.type !== target.type) return value;
+            const state = record.state, result = Object.assign({}, value);
+            if (target.video) return state.video_id !== target.video ? result
+                : defined(result, { resumeTicks: ticks(state.timeOffset), played: milliseconds(state.flaggedWatched) > 0 || undefined });
+            result.favorite = !record.removed && !record.temp;
+            if (!result.runtimeTicks) defined(result, { runtimeTicks: ticks(state.duration) });
+            if (record.type !== 'series') defined(result, { played: watched(record), playCount: milliseconds(state.timesWatched),
+                resumeTicks: ticks(state.timeOffset), datePlayed: isoDate(state.lastWatched) });
+            return result;
+        }, error => {
+            // Metadata stays usable without the library; Continue Watching reports an expired session.
+            if (cancelled(error)) throw error;
+            return value;
+        });
+    }
+    // Played items join the account the way Stremio's player adds them: temporary, outside the library.
+    function freshRecord(target, host) {
+        return meta({ itemId: key([target.type, target.id]) }, host).then(value => {
+            const now = new Date().toISOString();
+            let poster = null;
+            try { poster = parseUrl(value.poster).url; } catch (_) { }
+            return { _id: target.id, name: words(value.name) || words(value.title) || target.id, type: target.type, poster: poster,
+                posterShape: ['square', 'landscape', 'poster'].includes(value.posterShape) ? value.posterShape : 'poster',
+                removed: true, temp: true, _ctime: now, _mtime: now, state: blankState(),
+                behaviorHints: { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false } };
+        });
+    }
+    // The entry as the server holds it now. A whole-item write built on the cached library could undo
+    // another client's recent change, or replace an entry the cache dropped with a blank one.
+    function serverRecord(target, host, session) {
+        return apiCall(network(host), 'datastoreGet', { authKey: session.authKey, collection: 'libraryItem', ids: [target.id], all: false })
+            .then(result => {
+                if (!Array.isArray(result)) fail('invalid_response');
+                const found = result.find(value => object(value) && value._id === target.id);
+                if (!found) return undefined;
+                if (!libraryRecord(found) || found.type !== target.type) fail('library_item_unusable');
+                if (library.account === session && library.items) library.items.set(found._id, found);
+                return found;
+            });
+    }
+    // One write at a time per library entry, each a full item as datastorePut replaces it.
+    function writeLibrary(itemId, host, create, change) {
+        const session = config.account;
+        if (!session) fail('unsupported_capability');
+        const target = libraryTarget(itemId);
+        const previous = writes.get(target.id) || Promise.resolve();
+        const next = previous.then(() => undefined, () => undefined).then(() => serverRecord(target, host, session)).then(found => {
+            return found || (create ? freshRecord(target, host) : undefined);
+        }).then(record => {
+            if (!record || config.account !== session) return undefined;
+            const updated = JSON.parse(JSON.stringify(record));
+            updated.state = Object.assign(blankState(), updated.state);
+            if (change(updated, updated.state, target) === false) return undefined;
+            updated._mtime = new Date().toISOString();
+            return apiCall(network(host), 'datastorePut', { authKey: session.authKey, collection: 'libraryItem', changes: [updated] })
+                .then(() => {
+                    if (library.account === session && library.items) library.items.set(updated._id, updated);
+                    return updated;
+                });
+        });
+        writes.set(target.id, next);
+        const settle = () => { if (writes.get(target.id) === next) writes.delete(target.id); };
+        next.then(settle, settle);
+        return next;
+    }
+    function runtimeOf(target) {
+        const parent = cachedMeta(target.type, target.id), value = parent && item(parent, target.type);
+        return value && value.runtimeTicks ? value.runtimeTicks / ticksPerMs : 0;
+    }
+    function nextVideo(state, video) {
+        if (state.video_id === video) return false;
+        state.video_id = video;
+        state.overallTimeWatched = milliseconds(state.overallTimeWatched) + milliseconds(state.timeWatched);
+        state.timeWatched = 0;
+        state.flaggedWatched = 0;
+        return true;
+    }
+    // Mirrors stremio-core's player bookkeeping; credits (last 10%) clear the position on stop.
+    function playback(record, state, target, position, elapsed, stop) {
+        const video = target.video || (object(record.behaviorHints) && identifier(record.behaviorHints.defaultVideoId)
+            ? record.behaviorHints.defaultVideoId : record._id);
+        state.lastWatched = new Date().toISOString();
+        if (!nextVideo(state, video)) {
+            const delta = Math.min(Math.max(0, position - milliseconds(state.timeOffset)), elapsed);
+            state.timeWatched = milliseconds(state.timeWatched) + delta;
+            state.overallTimeWatched = milliseconds(state.overallTimeWatched) + delta;
+        }
+        if (!milliseconds(state.duration) && runtimeOf(target)) state.duration = runtimeOf(target);
+        const duration = milliseconds(state.duration);
+        state.timeOffset = stop && duration && position > duration * 0.9 ? 0 : position;
+        if (record.temp && !milliseconds(state.timesWatched)) record.removed = true;
+        if (record.removed) record.temp = true;
+    }
+    if (config.account) Promise.resolve().then(() => refresh(sourceHost)).catch(error => {
+        if (error.message !== 'configuration_changed') log(sourceHost, 'warn', 'Stremio add-on refresh failed', { code: error.message });
+    });
     return {
         describe: () => ({ capabilities: capabilities() }),
-        configuration: () => ({ configuration: config }),
+        // A reconnect draft holds the saved account, which QML must not see.
+        configuration: () => draft ? { mode: 'setup' } : config.account ? summary() : { mode: 'manual',
+            configuration: { addons: config.addons, server: config.server, approvedOrigins: config.approvedOrigins } },
         validateUrls: args => {
             const setup = setupUrls(args);
             return { addons: setup.urls.map(url => ({ url: url, origin: parseUrl(url).origin })),
@@ -650,29 +1102,17 @@ export function createSource(configuration, sourceHost) {
             const setup = setupUrls(args);
             const allowed = setup.urls.map(url => parseUrl(url).origin).concat(setup.imageOrigins);
             const origins = [], addons = [], connections = [];
-            function inspect(url, depth, name) {
-                return request(host, url).then(response => {
-                    if (!isRedirect(response.status)) return;
-                    if (depth >= 3) fail('redirect_limit');
-                    const target = redirectUrl(url, response.location);
-                    if (!allowed.includes(target.origin)) {
-                        if (origins.indexOf(target.origin) < 0) {
-                            origins.push(target.origin);
-                            connections.push({ origin: target.origin, addon: name, purpose: 'Companion catalogue' });
-                        }
-                        return;
-                    }
-                    return inspect(target.url, depth + 1, name);
-                });
-            }
             let chain = Promise.resolve();
             setup.urls.forEach(url => { chain = chain.then(() => json(host, url, undefined, allowed).then(manifest => {
                 validateManifest(manifest);
                 addons.push({ name: manifest.name, resources: manifest.resources.map(entry => typeof entry === 'string' ? entry : entry.name) });
-                const catalog = (manifest.catalogs || []).find(entry => catalogResource(manifest, entry)
-                    && !extras(entry).some(extra => extra.isRequired && extra.name !== 'skip'));
-                if (catalog) return inspect(endpoint({ url: url }, 'catalog', catalog.type, catalog.id,
-                    extras(catalog).some(extra => extra.name === 'skip') ? 'skip=0' : ''), 0, manifest.name);
+                const catalog = firstCatalog(manifest);
+                if (catalog) return companion(host, catalogProbe({ url: url }, catalog), allowed, 0).then(origin => {
+                    if (origin && origins.indexOf(origin) < 0) {
+                        origins.push(origin);
+                        connections.push({ origin: origin, addon: manifest.name, purpose: 'Companion catalogue' });
+                    }
+                });
             })); });
             return chain.then(() => ({ origins: origins, addons: addons, connections: connections }));
         },
@@ -685,7 +1125,7 @@ export function createSource(configuration, sourceHost) {
                 chain = chain.then(() => {
                     if (generation !== setupGeneration) fail('configuration_changed');
                     return json(host, url, undefined, allowed);
-                }).then(manifest => addons.push({ url: url, manifest: validateManifest(manifest) }));
+                }).then(manifest => addons.push({ url: url, manifest: compactManifest(validateManifest(manifest)) }));
             });
             const server = setup.server;
             if (server) chain = chain.then(() => {
@@ -697,33 +1137,234 @@ export function createSource(configuration, sourceHost) {
             return chain.then(() => {
                 if (generation !== setupGeneration) fail('configuration_changed');
                 config = { addons: addons, server: server,
-                    approvedOrigins: Array.from(new Set(allowed.concat(setup.serverOrigin ? [setup.serverOrigin] : []))) };
-                streams.clear();
-                torrents.clear();
-                torrentCreates.clear();
-                metadata.clear();
-                sourceHost.emit('configuration', config);
-                sourceHost.emit('capabilitiesChanged', { capabilities: capabilities() });
-                sourceHost.emit('changed', {});
-                return { account: 'stremio', label: 'Stremio', detail: addons.length + ' add-ons', configuration: config };
+                    approvedOrigins: Array.from(new Set(allowed.concat(setup.serverOrigin ? [setup.serverOrigin] : []))),
+                    account: null, pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: 0 };
+                signin = null;
+                reset();
+                announce();
+                return { account: 'stremio', label: 'Stremio', detail: addons.length + ' add-ons', configuration: persisted(config) };
+            });
+        },
+        // Sign-in, step 1: the password goes to Stremio only; the add-on hosts come back for the login screen to grant.
+        signIn: (args, host) => {
+            const email = typeof args.email === 'string' ? args.email.trim() : '';
+            const password = typeof args.password === 'string' ? args.password : '';
+            if (!email || email.length > 320 || !password || password.length > 4096) fail('credentials_required');
+            const generation = ++setupGeneration;
+            signin = null;
+            return apiCall(host, 'login', { type: 'Login', email: email, password: password, facebook: false }).then(result => {
+                if (!object(result) || !words(result.authKey) || result.authKey.length > 1024 || !object(result.user)
+                    || !identifier(result.user._id) || result.user._id.length > 256) fail('invalid_response');
+                const session = { authKey: result.authKey, user: result.user._id,
+                    email: (words(result.user.email) ? result.user.email.trim() : email).slice(0, 320) };
+                return apiCall(host, 'addonCollectionGet', { type: 'AddonCollectionGet', authKey: session.authKey, update: true })
+                    .then(collection => {
+                        if (generation !== setupGeneration) fail('configuration_changed');
+                        const found = collectionAddons(collection);
+                        signin = { session: session, addons: found.addons, skipped: found.skipped, companions: [] };
+                        log(host, 'info', 'Signed in to Stremio', { addons: found.addons.length, skipped: found.skipped });
+                        return { origins: unique(found.addons.map(addonOrigin)), addons: found.addons.length, skipped: found.skipped };
+                    }).catch(error => apiCall(host, 'logout', { type: 'Logout', authKey: session.authKey })
+                        .then(() => { throw error; }, () => { throw error; }));
+            });
+        },
+        // Step 2, once those hosts are granted: name the companion catalogue hosts their catalogues redirect to.
+        // Bounded so slow add-ons cannot fail sign-in; a host found later waits for consent in settings.
+        // Only HTTPS hosts are granted unasked: a redirect never opens a private-network address.
+        inspectAccount: (args, host) => {
+            const attempt = signin;
+            if (!attempt) fail('sign_in_required');
+            const allowed = unique(attempt.addons.map(addonOrigin)), found = [];
+            let expired = false;
+            const probes = pool(attempt.addons.map((addon, index) => ({ addon: addon, index: index })), 4, entry => {
+                const catalog = firstCatalog(entry.addon.manifest);
+                if (!catalog || expired) return undefined;
+                return companion(host, catalogProbe(entry.addon, catalog), allowed, 0).then(origin => { found[entry.index] = origin; }, error => {
+                    if (cancelled(error)) throw error;
+                    log(host, 'warn', 'Stremio add-on inspection failed', { code: error.message });
+                });
+            });
+            probes.catch(() => undefined);
+            return (host.delay ? Promise.race([probes, host.delay(inspectMs)]) : probes).then(() => {
+                expired = true;
+                if (signin !== attempt) fail('configuration_changed');
+                attempt.companions = unique(found.filter(origin => origin && origin.startsWith('https://'))).slice(0, companionLimit);
+                return { origins: attempt.companions };
+            });
+        },
+        // Step 3: the account becomes this source's configuration. No credential returns to QML.
+        finishSignIn: () => {
+            const attempt = signin;
+            if (!attempt) fail('sign_in_required');
+            signin = null;
+            ++setupGeneration;
+            const serverOrigin = config.server ? parseUrl(config.server).origin : '';
+            config = { account: attempt.session, addons: attempt.addons, pendingAddons: [], server: config.server,
+                approvedOrigins: unique(attempt.addons.map(addonOrigin).concat(attempt.companions, serverOrigin ? [serverOrigin] : [])),
+                mediaOrigins: config.mediaOrigins, artworkOrigins: config.artworkOrigins, skipped: attempt.skipped };
+            blocked = [];
+            reset();
+            announce();
+            const count = attempt.addons.length;
+            return { account: 'stremio:' + attempt.session.user, label: 'Stremio', detail: attempt.session.email + ' · ' + count
+                + (count === 1 ? ' add-on' : ' add-ons') + (attempt.skipped ? ' (' + attempt.skipped + ' skipped)' : '') };
+        },
+        refreshAccount: (args, host) => refresh(host).then(() => summary()),
+        validateServer: args => {
+            const value = serverUrl(args.server);
+            return { server: value, origin: value ? parseUrl(value).origin : '' };
+        },
+        saveServer: (args, host) => {
+            if (!config.account) fail('sign_in_required');
+            const value = serverUrl(args.server), snapshot = config;
+            return (value ? json(host, value + '/settings') : Promise.resolve(null)).then(settings => {
+                if (settings && (!object(settings.values) || !words(settings.values.serverVersion))) fail('invalid_streaming_server');
+                current(snapshot);
+                // The replaced server's origin stops being trusted unless an add-on lives there.
+                const old = snapshot.server ? parseUrl(snapshot.server).origin : '';
+                const kept = snapshot.approvedOrigins.filter(origin => origin !== old
+                    || snapshot.addons.concat(snapshot.pendingAddons).some(addon => addonOrigin(addon) === origin));
+                config = Object.assign({}, snapshot, { server: value,
+                    approvedOrigins: value ? unique(kept.concat(parseUrl(value).origin)) : kept });
+                reset();
+                sourceHost.emit('configuration', persisted(config));
+                return summary();
+            });
+        },
+        signOut: (args, host) => {
+            const session = config.account || signin && signin.session;
+            if (!session) return {};
+            return apiCall(host, 'logout', { type: 'Logout', authKey: session.authKey }).then(() => ({}), error => {
+                log(host, 'warn', 'Stremio sign-out failed', { code: error.message });
+                return {};
             });
         },
         approveOrigin: args => {
             const origin = originUrl(args.origin);
+            if (config.account && args.purpose === 'connection') {
+                // Granted by the host for a pending add-on or a catalogue host one was redirected to.
+                if (!config.pendingAddons.some(addon => addonOrigin(addon) === origin) && !blocked.includes(origin)) fail('invalid_origin');
+                blocked = blocked.filter(value => value !== origin);
+                if (config.approvedOrigins.includes(origin)) return {};
+                config.approvedOrigins = config.approvedOrigins.concat(origin);
+                sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins });
+                return {};
+            }
+            if (config.account) {
+                if (config.mediaOrigins.includes(origin) && config.approvedOrigins.includes(origin)) return {};
+                config.mediaOrigins = unique(config.mediaOrigins.concat(origin));
+                config.approvedOrigins = unique(config.approvedOrigins.concat(origin));
+                sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins, mediaOrigins: config.mediaOrigins });
+                return {};
+            }
             if (config.approvedOrigins.includes(origin)) return {};
             config.approvedOrigins = config.approvedOrigins.concat(origin);
             sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins });
             return {};
         },
-        libraries: () => ({ items: catalogs(false).map(row => ({ id: catalogId(row), title: row.addon.manifest.name + ' · '
-            + (words(row.catalog.name) || row.catalog.id), collectionType: row.catalog.type === 'series' ? 'tvshows' : 'movies' })) }),
-        browse: (args, host) => catalogPage(args, host, false),
+        libraries: () => {
+            const rows = catalogs(false);
+            if (!config.account) return { items: rows.map(row => ({ id: catalogId(row), title: row.addon.manifest.name + ' · '
+                + (words(row.catalog.name) || row.catalog.id), collectionType: row.catalog.type === 'series' ? 'tvshows' : 'movies' })) };
+            // One library for the account; catalogues are Home rows (Spool versions without placement list them too).
+            const titles = rows.map(row => catalogTitle(row.catalog));
+            return { items: [{ id: libraryId, title: 'Stremio' }].concat(rows.map((row, index) => ({ id: catalogId(row),
+                title: titles.indexOf(titles[index]) !== titles.lastIndexOf(titles[index]) ? row.addon.manifest.name + ' · ' + titles[index]
+                    : titles[index], collectionType: row.catalog.type === 'series' ? 'tvshows' : 'movies', placement: 'home' }))) };
+        },
+        browse: (args, host) => config.account && args.parentId === libraryId ? libraryPage(args, host) : catalogPage(args, host, false),
+        latest: (args, host) => {
+            const limit = Math.min(100, Math.max(1, bounded(args.limit, 1000, 20)));
+            if (!config.account || !args.parentId) return { items: [], cursor: null, exhausted: true };
+            return (args.parentId === libraryId ? libraryPage({ limit: limit, sortBy: 'DateCreated', sortOrder: 'Descending' }, host)
+                : catalogPage({ parentId: args.parentId, limit: limit }, host, false)).then(page => ({ items: page.items, cursor: null, exhausted: true }));
+        },
+        filterOptions: (args, host) => {
+            if (!config.account || args.parentId !== libraryId) fail('unsupported_operation');
+            return libraryItems(host).then(items => {
+                const types = [], labels = { Movie: 'Movies', Series: 'Series', Video: 'Other' };
+                items.forEach(record => {
+                    const type = seriesType(record.type);
+                    if (!record.removed && !record.temp && !types.includes(type)) types.push(type);
+                });
+                return { itemTypes: types.sort().map(type => ({ label: labels[type], value: type })),
+                    supported: ['includeItemTypes', 'filters:IsPlayed', 'filters:IsUnplayed', 'filters:IsResumable'] };
+            });
+        },
+        // Stremio's Continue Watching: in-progress entries, including temporary ones, most recent first.
+        resume: (args, host) => {
+            if (!config.account) return { items: [], cursor: null, exhausted: true };
+            return libraryItems(host).then(items => {
+                const rows = [];
+                items.forEach(record => {
+                    if (record.type !== 'other' && (!record.removed || record.temp) && milliseconds(record.state.timeOffset) > 0)
+                        rows.push({ record: record, at: time(record.state.lastWatched) || time(record._mtime) });
+                });
+                rows.sort((a, b) => b.at - a.at);
+                return localPage(rows, args, row => resumeEntry(row.record));
+            });
+        },
+        report: (args, host) => {
+            if (!config.account) fail('unsupported_capability');
+            if (!['start', 'progress', 'stop'].includes(args.event)) fail('invalid_report');
+            const target = libraryTarget(args.itemId), position = positionMs(args.positionTicks);
+            const now = Date.now(), last = reports.get(target.id);
+            // Spool reports every few seconds; Stremio needs far fewer writes.
+            if (args.event === 'progress' && last && now - last < progressWriteMs) return {};
+            const elapsed = last ? now - last + 5000 : 0;
+            reports.delete(target.id);
+            if (args.event !== 'stop') reports.set(target.id, now);
+            if (reports.size > 64) reports.delete(reports.keys().next().value);
+            return writeLibrary(args.itemId, host, true, (record, state) => playback(record, state, target, position, elapsed,
+                args.event === 'stop')).then(() => ({}), error => {
+                if (error.message === 'http_401' || cancelled(error)) throw error;
+                log(host, 'warn', 'Stremio progress write failed', { code: error.message });
+                return {};
+            });
+        },
+        progress: (args, host) => {
+            const position = positionMs(args.positionTicks);
+            return writeLibrary(args.itemId, host, false, (record, state, target) => {
+                if (target.video && state.video_id !== target.video) return false;
+                state.timeOffset = position;
+            }).then(() => ({}));
+        },
+        played: (args, host) => {
+            if (typeof args.value !== 'boolean') fail('invalid_value');
+            return writeLibrary(args.itemId, host, args.value, (record, state, target) => {
+                // The series entry tracks one episode's progress. Per-episode marks live in Stremio's
+                // watched bitfield, which is not written, so another episode leaves the entry alone.
+                if (target.video && state.video_id !== target.video) return false;
+                if (args.value) {
+                    if (!target.video || !milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
+                    state.flaggedWatched = 1;
+                    state.lastWatched = new Date().toISOString();
+                } else {
+                    if (!target.video) state.timesWatched = 0;
+                    state.flaggedWatched = 0;
+                }
+                state.timeOffset = 0;
+            }).then(() => ({}));
+        },
+        // Stremio has no separate favourites: its library is the saved list, so favourite means in the library.
+        favorite: (args, host) => {
+            if (typeof args.value !== 'boolean') fail('invalid_value');
+            return writeLibrary(args.itemId, host, args.value, record => {
+                if (args.value ? !record.removed && !record.temp : record.removed && !record.temp) return false;
+                record.removed = !args.value;
+                record.temp = false;
+            }).then(written => {
+                // Membership changes what the Stremio library lists; the item's own state Spool publishes itself.
+                if (written) sourceHost.emit('changed', { itemId: args.itemId });
+                return {};
+            });
+        },
         search: (args, host) => catalogPage(args, host, true),
-        details: (args, host) => detail(args, host).then(value => ({ item: value })),
+        details: (args, host) => detail(args, host).then(value => withLibrary(value, args.itemId, host)).then(value => ({ item: value })),
         items: (args, host) => {
             const rows = []; let chain = Promise.resolve();
             (args.ids || []).forEach(id => {
-                chain = chain.then(() => detail({ itemId: id }, host)).then(value => rows.push(value), error => {
+                chain = chain.then(() => detail({ itemId: id }, host)).then(value => withLibrary(value, id, host)).then(value => rows.push(value), error => {
                     if (!['metadata_unavailable', 'invalid_metadata'].includes(error.message)) throw error;
                 });
             });
