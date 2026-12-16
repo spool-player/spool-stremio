@@ -93,6 +93,35 @@ function staticHostCatalogue() {
     });
 }
 
+// A static host publishes the add-on's own pages only (here four films each) and no page past the last. Spool's
+// pages can be smaller: the rest of an add-on page is read from the same file, the next skip is where that page
+// ends, and the missing page after the last ends the catalogue rather than failing it.
+function staticHostPaging() {
+    const f = staticHost(), films = Array.from({ length: 8 }, (_, index) => ({ id: 'iaf-' + index, type: 'movie', name: 'Classic ' + index }));
+    f.files['/stremio-classics/catalog/movie/ia-classics.json'] = { metas: films.slice(0, 4) };
+    f.files['/stremio-classics/catalog/movie/ia-classics/skip=4.json'] = { metas: films.slice(4) };
+    delete f.files['/stremio-classics/catalog/movie/ia-classics/skip=2.json'];
+    delete f.files['/stremio-classics/catalog/movie/ia-classics/skip=3.json'];
+    const source = createSource({ addons: [classicsAddon()], approvedOrigins: [pages] }, f.host);
+    const parent = source.libraries({}).items[0].id, titles = [];
+    let count = 0;
+    function next(cursor) {
+        check(++count <= 8, 'paging ends');
+        return source.browse({ parentId: parent, limit: 3, cursor: cursor }, f.host).then(page => {
+            check(page.items.length <= 3, 'the host page size holds');
+            page.items.forEach(entry => titles.push(entry.title));
+            return page.exhausted ? page : next(page.cursor);
+        });
+    }
+    return next(null).then(page => {
+        equal([page.cursor, titles], [null, films.map(entry => entry.name)], 'every film once, in order, and then the end');
+        equal(paths(f, '/catalog/'), ['/catalog/movie/ia-classics.json', '/catalog/movie/ia-classics.json',
+            '/catalog/movie/ia-classics/skip=4.json', '/catalog/movie/ia-classics/skip=4.json', '/catalog/movie/ia-classics/skip=8.json'],
+        'skip only at the add-on\'s page boundaries');
+        equal(f.logs.filter(entry => entry.level === 'warn'), [], 'the end is not a failure');
+    });
+}
+
 // Without an account every catalogue is a library. Titles lead with what the row lists, name its type unless the
 // catalogue already does, and name a catalogue's add-on once.
 function rowTitles() {
@@ -107,5 +136,5 @@ function rowTitles() {
 }
 
 export function runCatalogueContract() {
-    return sequence([staticHostCatalogue, rowTitles], run => run());
+    return sequence([staticHostCatalogue, staticHostPaging, rowTitles], run => run());
 }

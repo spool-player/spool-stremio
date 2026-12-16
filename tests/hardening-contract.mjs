@@ -298,14 +298,19 @@ function catalogAndEpisodes() {
         return source.browse({ parentId: parent, limit: 1, cursor: page.cursor }, host);
     }).then(page => {
         equal([page.exhausted, page.cursor], [true, null], 'empty skip page closes catalog');
-        equal(requests.map(entry => (/skip=(\d+)/.exec(entry.url) || ['', 'none'])[1]), ['none', '2', '4'], 'skip wire offsets');
+        equal(requests.map(entry => (/skip=(\d+)/.exec(entry.url) || ['', 'none'])[1]), ['none', 'none', '4'], 'skip wire offsets: the rest of a page, then where it ends');
         const start = requests.length;
         return sequence([[true, null], [5, '[0,null]'], [5, '[2,0]']], pair => rejects(
             () => source.browse({ parentId: parent, limit: pair[0], cursor: pair[1] }, host), 'invalid_pagination'
         )).then(() => equal(requests.length, start, 'invalid pagination does not go on the wire'));
     }).then(() => {
         catalog = 'repeat';
-        return source.search({ query: '合法/🎬', limit: 1 }, host).then(page => source.search({ query: '合法/🎬', cursor: page.cursor }, host));
+        // The second page reads the rest of the first; the third, asked with skip, repeats it.
+        return source.search({ query: '合法/🎬', limit: 1 }, host).then(page => source.search({ query: '合法/🎬', cursor: page.cursor }, host))
+            .then(page => {
+                equal([page.exhausted, page.items.map(item => item.title)], [false, ['Next']], 'the rest of the first page');
+                return source.search({ query: '合法/🎬', cursor: page.cursor }, host);
+            });
     }).then(page => {
         equal([page.exhausted, page.items.length], [true, 0], 'ignored skip cannot loop');
         equal(requests[3].url.endsWith('/search=' + encodeURIComponent('合法/🎬') + '.json'), true, 'search extra escaping');

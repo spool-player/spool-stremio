@@ -696,13 +696,15 @@ export function createSource(configuration, sourceHost) {
         const selected = args.parentId ? all.filter(row => catalogId(row) === args.parentId) : all;
         if (args.parentId && !selected.length) fail('catalog_unavailable');
         const limit = Math.max(1, bounded(args.limit, 100, 50));
-        let index = 0, offset = 0, previous;
+        // A skip catalogue's cursor names the add-on's page (its skip) and how far into it the host has read.
+        let index = 0, offset = 0, previous, within = 0;
         if (args.cursor !== undefined && args.cursor !== null) {
             let cursor;
             try { cursor = JSON.parse(args.cursor); } catch (_) { fail('invalid_pagination'); }
-            if (!Array.isArray(cursor) || cursor.length < 2 || cursor.length > 3 || !cursor.every(Number.isInteger)) fail('invalid_pagination');
+            if (!Array.isArray(cursor) || cursor.length < 2 || cursor.length > 4 || !cursor.every(Number.isInteger)) fail('invalid_pagination');
             index = bounded(cursor[0], selected.length, 0); offset = bounded(cursor[1], 1000000, 0);
-            if (cursor.length === 3) previous = bounded(cursor[2], 0xffffffff, 0);
+            if (cursor.length >= 3) previous = bounded(cursor[2], 0xffffffff, 0);
+            if (cursor.length === 4) within = bounded(cursor[3], 1000000, 0);
         }
         if (index >= selected.length) return { items: [], exhausted: true, cursor: null };
         const row = selected[index];
@@ -726,26 +728,32 @@ export function createSource(configuration, sourceHost) {
         const page = !reuse ? load(host, snapshot)
             : cached(catalogues, endpoint(row.addon, 'catalog', row.catalog.type, row.catalog.id, extraText), host, load, false, catalogueTtlMs);
         return page.then(metas => {
-            const rows = row.skip ? metas : metas.slice(offset);
-            const fingerprint = row.skip && rows.length ? catalogFingerprint(rows) : undefined;
-            // An add-on that ignores skip would otherwise keep the catalogue open indefinitely.
-            const repeated = fingerprint !== undefined && fingerprint === previous;
+            const rows = row.skip ? metas.slice(within) : metas.slice(offset);
+            const fingerprint = row.skip && metas.length ? catalogFingerprint(metas) : undefined;
+            // An add-on that ignores skip would otherwise keep the catalogue open indefinitely. Reading on inside a
+            // page asks for that page again, so only a new page can repeat the last one.
+            const repeated = !within && fingerprint !== undefined && fingerprint === previous;
             const items = [];
             let consumed = 0;
             while (!repeated && consumed < rows.length && items.length < limit) {
                 const value = item(rows[consumed++], row.catalog.type);
                 if (value) items.push(value);
             }
-            const end = offset + consumed;
-            const more = !repeated && end <= 1000000 && (row.skip ? consumed > 0 : consumed < rows.length);
-            const next = more ? row.skip ? [index, end, fingerprint] : [index, end] : [index + 1, 0];
+            // The next skip is where the add-on's page ends, as in stremio-core: a static host publishes only its own
+            // page boundaries, so a host page smaller than the add-on's reads the rest of that page next.
+            const read = Math.min(within, metas.length) + consumed, end = row.skip ? offset + metas.length : offset + consumed;
+            const next = repeated || !metas.length || end > 1000000 ? [index + 1, 0]
+                : row.skip ? read < metas.length ? [index, offset, fingerprint, read] : [index, end, fingerprint]
+                    : consumed < rows.length ? [index, end] : [index + 1, 0];
             const exhausted = next[0] >= selected.length;
             return { items: items, exhausted: exhausted, cursor: exhausted ? null : JSON.stringify(next) };
         }, error => {
             error.addon = row.addon.manifest.name;
+            // A static host has no page past its last one: a later page that is not there ends the catalogue.
+            const ended = row.skip && offset > 0 && error.message === 'http_404';
             // Search spans every catalogue: one failing add-on costs its own results only.
-            if (!search || args.parentId || cancelled(error) || error.message === 'configuration_changed') throw error;
-            log(host, 'warn', 'Stremio catalogue skipped', { addon: error.addon, code: error.message });
+            if (!ended && (!search || args.parentId || cancelled(error) || error.message === 'configuration_changed')) throw error;
+            if (!ended) log(host, 'warn', 'Stremio catalogue skipped', { addon: error.addon, code: error.message });
             const exhausted = index + 1 >= selected.length;
             return { items: [], exhausted: exhausted, cursor: exhausted ? null : JSON.stringify([index + 1, 0]) };
         });

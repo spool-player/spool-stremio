@@ -79,9 +79,11 @@ Browse libraries supplied by callable catalogues, titled like "Popular movies ·
 catalogue named after its add-on gives the name once); search uses catalogues advertising the
 `search` extra. Requests follow Stremio's paths: no extras means no extra segment, and a first
 page sends `skip` only when the catalogue requires it, so add-ons published as static files (for
-example on GitHub Pages) list. Later pages advance `skip` by consumed backend rows until the backend
-sends an empty or repeated page, even when backend and host page sizes differ or individual records
-are malformed. A catalogue that cannot be read fails with its code, never as an empty library.
+example on GitHub Pages) list. As in stremio-core, `skip` advances to where the add-on's page
+ends: a host page smaller than the add-on's reads the rest of that page next, so a static host
+meets only the page boundaries it publishes. Paging ends on an empty or repeated page, or a later
+page that is not there (HTTP 404), even when individual records are malformed. A catalogue whose
+first page cannot be read fails with its code, never as an empty library.
 IDs stay opaque, and series metadata supplies seasons and episode IDs. Required-extra catalogues
 that cannot be called without configuration are not advertised. A stream-only add-on supplies nothing to browse;
 add a catalogue add-on.

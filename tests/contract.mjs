@@ -28,7 +28,7 @@ function catalogPaginationContract() {
     for (const operation of ['browse', 'search']) {
         for (const scenario of [
             { skip: { name: 'skip', isRequired: true }, backendLimit: 20, total: 40, offsets: [0, 20, 40] },
-            { skip: { name: 'skip' }, backendLimit: 80, total: 80, offsets: [0, 50, 80] },
+            { skip: { name: 'skip' }, backendLimit: 80, total: 80, offsets: [0, 0, 80] },
             { skip: null, backendLimit: 80, total: 80, offsets: [0, 0] }
         ]) {
             sequence = sequence.then(() => {
@@ -44,8 +44,9 @@ function catalogPaginationContract() {
                 let rows;
                 if (url.indexOf('/paged') >= 0) {
                     const match = /skip=(\d+)/.exec(url);
-                    check(offsets.length ? !scenario.skip || !!match : !!match === !!(scenario.skip && scenario.skip.isRequired),
-                        'a first page sends skip only when it is required, later pages always');
+                    check(!match || !!scenario.skip && (Number(match[1]) > 0 || !!scenario.skip.isRequired),
+                        'skip goes out past the start, and at the start only when it is required');
+                    check(!!match || !scenario.skip || !scenario.skip.isRequired, 'a required skip always goes out');
                     const offset = match ? Number(match[1]) : 0;
                     offsets.push(offset);
                     rows = metas.slice(offset, offset + scenario.backendLimit);
@@ -65,7 +66,7 @@ function catalogPaginationContract() {
                 });
             }
             return nextPage().then(() => {
-            check(JSON.stringify(offsets) === JSON.stringify(scenario.offsets), operation + ' advances by emitted items until empty');
+            check(JSON.stringify(offsets) === JSON.stringify(scenario.offsets), operation + ' advances by add-on pages until empty');
             check(delivered.length === scenario.total + 1 && delivered[scenario.total] === 'next-film', operation + ' advances to the next catalog');
             for (let index = 0; index < scenario.total; ++index)
                 check(delivered[index] === 'page-' + index, operation + ' delivers every backend item once in order');
@@ -144,8 +145,12 @@ export function run() {
             const library = source.libraries({}).items[0];
             return source.browse({ parentId: library.id, limit: 1, cursor: result.cursor }, host);
         }).then(result => {
+            check(!result.exhausted && result.items.length === 1 && result.items[0].title === 'Second Film', 'the rest of an add-on page');
+            check(!requests.some(request => request.url.endsWith('/skip=1.json')), 'no skip inside an add-on page');
+            return source.browse({ parentId: source.libraries({}).items[0].id, limit: 1, cursor: result.cursor }, host);
+        }).then(result => {
             check(result.exhausted && result.items.length === 0, 'empty skip page terminates');
-            check(requests.some(request => request.url.endsWith('/skip=1.json')), 'skip wire protocol');
+            check(requests.some(request => request.url.endsWith('/skip=2.json')), 'skip wire protocol');
             return source.search({ query: 'a/b & c', limit: 5 }, host);
         }).then(result => {
             check(result.items.length === 2 && requests.some(request => request.url.indexOf('search=a%2Fb%20%26%20c') >= 0), 'search escaping');
