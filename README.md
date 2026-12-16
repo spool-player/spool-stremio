@@ -30,9 +30,10 @@ past 32. Transport URLs may keep a query string; it follows each resource path a
 
 The account has one library, **Stremio**, with your saved items and their progress; add-on
 catalogues are Home rows (`placement: "home"`, shown as libraries by Spool versions that predate
-it). Continue Watching, progress, played and favourite (library membership) write back to the
-account, each from the entry as Stremio holds it at that moment. Played on an episode is recorded
-only for the series' current episode: Stremio's per-episode watched marks are not written. The add-on list refreshes when the account starts and when its settings open; add-ons on
+it), titled by catalogue and type, such as "Popular movies", with the add-on's name after it only
+when two rows would read alike. Continue Watching, progress, played and favourite (library
+membership) write back to the account, each from the entry as Stremio holds it at that moment.
+Played on an episode is recorded only for the series' current episode: Stremio's per-episode watched marks are not written. The add-on list refreshes when the account starts and when its settings open; add-ons on
 a host the account has not granted wait there for Spool's consent prompt, one per host. Artwork
 hosts used by the account's add-ons are approved automatically, up to 16. Selecting a stream still
 asks before connecting to a new media host, even an add-on's own host. A stream address that
@@ -73,7 +74,8 @@ wrap long addresses, and use Tab/Shift+Tab to move between controls rather than 
 Up/Down edit within multiline text; at the first/last displayed line they leave the field.
 Back exits multiline editing before closing the provider screen.
 
-Browse libraries supplied by callable catalogues; search uses catalogues advertising the
+Browse libraries supplied by callable catalogues, titled like "Popular movies · Cinemeta" (a
+catalogue named after its add-on gives the name once); search uses catalogues advertising the
 `search` extra. Requests follow Stremio's paths: no extras means no extra segment, and a first
 page sends `skip` only when the catalogue requires it, so add-ons published as static files (for
 example on GitHub Pages) list. Later pages advance `skip` by consumed backend rows until the backend

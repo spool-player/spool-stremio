@@ -16,7 +16,7 @@ const addonNodes = 4000, addonBytes = 192 * 1024;
 const ticksPerMs = 10000, progressWriteMs = 60000, libraryTtlMs = 30000, catalogueTtlMs = 300000;
 // Companion probing stops well inside Spool's 15 s operation deadline.
 const inspectMs = 8000;
-const typeLabels = { movie: 'Movies', series: 'Series', channel: 'Channels', tv: 'TV' };
+const typeNouns = { movie: 'movies', series: 'series', channel: 'channels', tv: 'TV' };
 const typeWords = { movie: /\b(movies?|films?)\b/i, series: /\b(series|shows?|tv)\b/i, channel: /\bchannels?\b/i, tv: /\btv\b/i };
 function fail(code) { throw new Error(code); }
 function cancelled(error) { return ['cancelled', 'action_cancelled', 'operation_cancelled', 'operation_timeout'].includes(error.message); }
@@ -445,12 +445,19 @@ function logSkipped(host, found) {
     found.skipped.forEach(entry => log(host, 'info', 'Stremio add-on skipped', { addon: entry.name, code: entry.reason }));
     if (found.droppedCatalogs) log(host, 'info', 'Stremio catalogues over the limit left out', { count: found.droppedCatalogs });
 }
-// Home rows show library titles verbatim, so each names its type unless the catalogue already does.
+// Home rows show library titles verbatim, so each names its type unless the catalogue already does: "Popular movies".
 function catalogTitle(catalog) {
     const name = words(catalog.name) || catalog.id;
-    const label = typeLabels[catalog.type] || catalog.type.charAt(0).toUpperCase() + catalog.type.slice(1);
     const pattern = typeWords[catalog.type];
-    return (pattern ? pattern.test(name) : name.toLowerCase().indexOf(catalog.type.toLowerCase()) >= 0) ? name : name + ' · ' + label;
+    if (pattern ? pattern.test(name) : name.toLowerCase().indexOf(catalog.type.toLowerCase()) >= 0) return name;
+    return typeNouns[catalog.type] ? name + ' ' + typeNouns[catalog.type]
+        : name + ' · ' + catalog.type.charAt(0).toUpperCase() + catalog.type.slice(1);
+}
+// The add-on follows what the row lists, which then survives a shortened title; a catalogue named after its add-on
+// says the name once.
+function sourcedTitle(row) {
+    const title = catalogTitle(row.catalog), addon = row.addon.manifest.name;
+    return (words(row.catalog.name) || row.catalog.id).trim().toLowerCase() === addon.trim().toLowerCase() ? title : title + ' · ' + addon;
 }
 function milliseconds(value) { return Number.isSafeInteger(value) && value > 0 ? value : 0; }
 function ticks(value) {
@@ -1434,13 +1441,14 @@ export function createSource(configuration, sourceHost) {
         },
         libraries: () => {
             const rows = catalogs(false);
-            if (!config.account) return { items: rows.map(row => ({ id: catalogId(row), title: row.addon.manifest.name + ' · '
-                + (words(row.catalog.name) || row.catalog.id), collectionType: row.catalog.type === 'series' ? 'tvshows' : 'movies' })) };
+            const collection = row => row.catalog.type === 'series' ? 'tvshows' : 'movies';
+            if (!config.account)
+                return { items: rows.map(row => ({ id: catalogId(row), title: sourcedTitle(row), collectionType: collection(row) })) };
             // One library for the account; catalogues are Home rows (Spool versions without placement list them too).
             const titles = rows.map(row => catalogTitle(row.catalog));
             return { items: [{ id: libraryId, title: 'Stremio' }].concat(rows.map((row, index) => ({ id: catalogId(row),
-                title: titles.indexOf(titles[index]) !== titles.lastIndexOf(titles[index]) ? row.addon.manifest.name + ' · ' + titles[index]
-                    : titles[index], collectionType: row.catalog.type === 'series' ? 'tvshows' : 'movies', placement: 'home' }))) };
+                title: titles.indexOf(titles[index]) !== titles.lastIndexOf(titles[index]) ? sourcedTitle(row) : titles[index],
+                collectionType: collection(row), placement: 'home' }))) };
         },
         browse: reported('browse', (args, host) => config.account && args.parentId === libraryId ? libraryPage(args, host)
             : catalogPage(args, host, false)),

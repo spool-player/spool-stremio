@@ -316,8 +316,8 @@ function libraryAndResume() {
         const libraries = source.libraries({}).items;
         equal(libraries[0], { id: libraryId, title: 'Stremio' }, 'one Stremio library first');
         equal(libraries.slice(1).map(entry => [entry.title, entry.collectionType, entry.placement]), [
-            ['Cinemeta · Popular · Movies', 'movies', 'home'], ['Popular · Series', 'tvshows', 'home'],
-            ['Keyed · Popular · Movies', 'movies', 'home'], ['New Shows', 'tvshows', 'home']], 'catalogues are titled Home rows');
+            ['Popular movies · Cinemeta', 'movies', 'home'], ['Popular series', 'tvshows', 'home'],
+            ['Popular movies · Keyed', 'movies', 'home'], ['New Shows', 'tvshows', 'home']], 'catalogues are titled Home rows');
         return page({ sortBy: 'SortName', sortOrder: 'Ascending' });
     }).then(ids => {
         equal(ids, ['tt002', 'tt001', 'tt003'], 'saved items only, by name');
@@ -525,8 +525,7 @@ function manualUnchanged() {
     const source = createSource({ addons: [{ url: cinemeta + '/manifest.json', manifest: cinemetaManifest }], approvedOrigins: [cinemeta] }, f.host);
     return flush().then(() => {
         check(!f.requests.some(entry => entry.url.startsWith(api)), 'manual mode never contacts Stremio accounts');
-        equal(source.libraries({}).items.map(entry => [entry.title, entry.placement]), [['Cinemeta · Popular', undefined],
-            ['Cinemeta · Popular', undefined]], 'manual catalogues stay libraries');
+        equal(source.libraries({}).items.map(entry => entry.placement), [undefined, undefined], 'manual catalogues stay libraries');
         equal(Object.keys(source.describe().capabilities).sort(), ['httpMetadata', 'originGrants', 'search'], 'no account offers');
         equal(source.configuration({}).mode, 'manual', 'manual settings screen');
         return source.resume({ limit: 10 }, f.host);
@@ -557,8 +556,8 @@ function realCollection() {
         check(nodes(configuration) < 5000 && JSON.stringify(configuration).length * 2 < 256 * 1024, 'configuration stays within Spool event bounds');
         const rows = createSource(configuration, f.host).libraries({}).items.map(entry => entry.title);
         check(rows.includes('RealDebrid · Other'), 'a catalogue without a "catalog" resource is a Home row, as in Stremio');
-        equal(rows.filter(title => /^Cinemeta|^Featured/.test(title)), ['Cinemeta · Popular · Movies', 'Cinemeta · Popular · Series',
-            'Featured · Movies', 'Featured · Series'], 'Cinemeta rows that need no genre or video list');
+        equal(rows.filter(title => /Cinemeta$|^Featured/.test(title)), ['Popular movies · Cinemeta', 'Popular series · Cinemeta',
+            'Featured movies', 'Featured series'], 'Cinemeta rows that need no genre or video list');
     });
 }
 
@@ -633,7 +632,7 @@ function playableItems() {
         return source.search({ query: 'film', limit: 10 }, f.host);
     }).then(page => {
         equal(playable(page), [['Beta Film', undefined], ['Anime Film', false]], 'a search result no stream add-on serves is a lookup');
-        const row = source.libraries({}).items.find(entry => entry.title === 'Cinemeta · Popular · Movies').id;
+        const row = source.libraries({}).items.find(entry => entry.title === 'Popular movies · Cinemeta').id;
         return source.browse({ parentId: row, limit: 10 }, f.host);
     }).then(page => {
         equal(playable(page), [['Beta Film', undefined], ['Plain Film', undefined], ['Anime Show', false]],
@@ -678,7 +677,7 @@ function homeRowsAndLibrary() {
     const catalogueRequests = () => f.requests.filter(entry => entry.url.startsWith(catalogues)).length;
     return live(f).then(value => {
         source = value;
-        row = source.libraries({}).items.find(entry => entry.title === 'Keyed · Popular · Movies').id;
+        row = source.libraries({}).items.find(entry => entry.title === 'Popular movies · Keyed').id;
         return Promise.all([source.latest({ parentId: row, limit: 20 }, f.host), source.latest({ parentId: row, limit: 120 }, f.host)]);
     }).then(results => {
         equal(results.map(result => result.items.map(entry => entry.title)), [['Keyed Film'], ['Keyed Film']], 'both Home requests answered');

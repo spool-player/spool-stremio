@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Catalogue requests for add-ons set up by URL, against a static file host and add-ons shaped as
+// Catalogue requests and row titles for add-ons set up by URL, against a static file host and add-ons shaped as
 // they are published. Nothing live is contacted.
 import { createSource } from '../logic/provider.mjs';
 import * as real from './addon-manifests.mjs';
@@ -93,6 +93,15 @@ function staticHostCatalogue() {
     });
 }
 
+// Without an account every catalogue is a library. Titles lead with what the row lists, name its type unless the
+// catalogue already does, and name a catalogue's add-on once.
+function rowTitles() {
+    const source = createSource({ addons: [{ url: 'https://cinemeta.example/manifest.json', manifest: real.cinemeta.manifest },
+        classicsAddon()], approvedOrigins: [] }, staticHost().host);
+    equal(source.libraries({}).items.map(entry => entry.title), ['Popular movies · Cinemeta', 'Popular series · Cinemeta',
+        'Featured movies · Cinemeta', 'Featured series · Cinemeta', 'Classic Films 1900-1999'], 'manual library titles');
+}
+
 export function runCatalogueContract() {
-    return sequence([staticHostCatalogue], run => run());
+    return sequence([staticHostCatalogue, rowTitles], run => run());
 }
