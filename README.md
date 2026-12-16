@@ -3,15 +3,40 @@
 An original, independently maintained [Spool](https://github.com/spool-player/spool) provider,
 not a fork of an existing media-server provider. It speaks the Stremio add-on HTTP protocol
 and delegates torrents to an external Stremio-compatible streaming server that you run.
-No default add-ons, accounts, embedded torrent engine or on-device encoding are included.
+No default add-ons, embedded torrent engine or on-device encoding are included.
 
-Release **0.1.4** uses the source-only socket host contract, publishes `.szo`
-packages, and advances add-on `skip` pagination independently of host page limits.
+Release **0.2.0** signs in with a Stremio account by default: add-ons, library and watch progress
+come from the account. Manual add-on URLs remain available without an account.
 
 ## Connect and use
 
 Install from `https://github.com/spool-player/spool-stremio` in Spool's provider settings.
-The provider's own screen accepts up to eight full manifest URLs, one per line, such as
+
+### Stremio account (default)
+
+Enter the email and password you use at web.stremio.com. The password goes only to
+`api.strem.io` (the manifest's one pre-approved origin) and is never stored, logged or returned
+to the screen; the account keeps only Stremio's session key and the email for display. Signing in
+takes the account's add-ons in its order (up to 32) and grants their hosts, and the companion
+catalogue hosts their first catalogues redirect to, with no further questions. Add-ons Spool
+cannot use are skipped and counted: Local Files, add-ons that need configuring, plain-HTTP public
+hosts and add-ons without catalogue/metadata/stream/subtitle resources. Transport URLs may keep a
+query string; it follows each resource path as in stremio-core.
+
+The account has one library, **Stremio**, with your saved items and their progress; add-on
+catalogues are Home rows (`placement: "home"`, shown as libraries by Spool versions that predate
+it). Continue Watching, progress, played and favourite (library membership) write back to the
+account. The add-on list refreshes when the account starts and when its settings open; add-ons on
+a host the account has not granted wait there for Spool's consent prompt, one per host. Artwork
+hosts used by the account's add-ons are approved automatically, up to 16. Selecting a stream still
+asks before connecting to a new media host, even an add-on's own host. Add a streaming server in
+the account's settings. Removing the account signs it out of Stremio. Premium profile add-on lists
+are not used.
+
+### Add-on URLs
+
+**Use add-on URLs instead** on the sign-in screen opens the manual setup.
+It accepts up to eight full manifest URLs, one per line, such as
 `https://v3-cinemeta.strem.io/manifest.json` (a catalogue/metadata add-on, not a stream source).
 Configured URLs may contain private keys in their path: keep them private. Query strings,
 fragments, embedded username/password credentials and non-HTTP(S) URLs are rejected.
@@ -68,10 +93,11 @@ No HLS/transcode route is substituted when the server is missing or fails.
 
 ## Permissions and limitations
 
-The manifest has **no wildcard or pre-approved origins**. Add-on/server fetches are gated by
-Spool's exact account allowlist. This provider independently omits unapproved artwork URLs and
-requests exact media-origin consent before returning playback/download URLs. Add optional image
-origins in settings to load artwork; unknown image hosts result in no artwork request.
+The manifest has **no wildcard** and pre-approves only `https://api.strem.io`. Add-on/server
+fetches are gated by Spool's exact account allowlist. This provider independently omits unapproved
+artwork URLs and requests exact media-origin consent before returning playback/download URLs. In
+manual setup, add optional image origins in settings to load artwork; unknown image hosts result
+in no artwork request. Signed-in accounts approve the HTTPS artwork hosts their add-ons use, up to 16.
 Removing an add-on does not revoke Spool's already-granted native permission: remove the account
 to discard its native grants. Editing trusted image/media origins also restricts this provider's
 own returned URLs. Origin approval allows any account request to that exact origin, not merely
@@ -92,7 +118,8 @@ picker chooses the endpoint, headers and original container; HEAD checks reject 
 playlist/text responses. A known positive file size is required from HEAD or torrent metadata.
 HLS/DASH, unknown filename containers, unknown sizes and expired links are not offered as
 downloaded files. Native Spool owns transfer, cancellation and storage. No `downloadTranscode`,
-quality-control, preview, speed-test or watch-state capability is claimed. Direct HTTP media and
+quality-control, preview or speed-test capability is claimed; watch state is offered only to
+signed-in accounts. Direct HTTP media and
 external-server original torrent files are supported; no fake server transcoding is implemented.
 
 Provider logging uses shared `host.log` and records only stable messages, counts and error codes:
