@@ -19,10 +19,14 @@ Enter the email and password you use at web.stremio.com. The password goes only 
 to the screen; the account keeps only Stremio's session key and the email for display. Signing in
 takes the account's add-ons in its order (up to 32) and grants their hosts, and the HTTPS companion
 catalogue hosts their first catalogues redirect to within a few seconds, with no further questions;
-other redirect hosts wait for consent in the account's settings. Add-ons Spool
-cannot use are skipped and counted: Local Files, add-ons that need configuring, plain-HTTP public
-hosts and add-ons without catalogue/metadata/stream/subtitle resources. Transport URLs may keep a
-query string; it follows each resource path as in stremio-core.
+other redirect hosts wait for consent in the account's settings. Add-ons are read as stremio-core
+reads them: catalogues need no `catalog` resource, any number are accepted (Spool keeps 32 per add-on
+and 96 in all, never at the cost of a stream add-on), and `configurationRequired` only matters when
+setting up add-on URLs by hand, because Stremio uses an installed add-on regardless. Add-ons Spool
+cannot use are skipped, and the account's settings name each with its reason (it is also logged by
+name and code): Local Files, the legacy `/stremio/v1` protocol, plain-HTTP public hosts, add-ons
+without catalogue/metadata/stream/subtitle resources, unreadable manifests, duplicates and add-ons
+past 32. Transport URLs may keep a query string; it follows each resource path as in stremio-core.
 
 The account has one library, **Stremio**, with your saved items and their progress; add-on
 catalogues are Home rows (`placement: "home"`, shown as libraries by Spool versions that predate
@@ -31,7 +35,16 @@ account, each from the entry as Stremio holds it at that moment. Played on an ep
 only for the series' current episode: Stremio's per-episode watched marks are not written. The add-on list refreshes when the account starts and when its settings open; add-ons on
 a host the account has not granted wait there for Spool's consent prompt, one per host. Artwork
 hosts used by the account's add-ons are approved automatically, up to 16. Selecting a stream still
-asks before connecting to a new media host, even an add-on's own host. Add a streaming server in
+asks before connecting to a new media host, even an add-on's own host. A stream address that
+redirects (debrid links) is followed for up to three hops: each new host on the way asks the same
+consent, the stream's `Authorization` and `Cookie` headers stay with its own host, and playback and
+downloads use the final address. When nothing can play, the stream list shows the account's
+stream add-ons that are skipped or waiting for permission, and says whether no stream add-on is
+installed or the installed ones found nothing; torrents without a streaming server stay listed,
+disabled. Titles that no stream add-on can serve are marked as lookups (`playable: false`), so
+search prefers a playable copy from another source; a stream add-on waiting for permission still
+counts. Home rows reuse a catalogue response for five minutes, and a library past Spool's 8 MiB
+response bound loads in parts. Add a streaming server in
 the account's settings. Removing the account signs it out of Stremio. Premium profile add-on lists
 are not used.
 

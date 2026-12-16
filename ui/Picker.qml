@@ -21,7 +21,20 @@ FocusScope {
             "This torrent needs a streaming server. Set one in Manage Stremio add-ons, then try again.",
             "unsupported_stream":
             "This add-on returned an external player, browser or unsupported stream. Choose an HTTP stream or torrent.",
-            "nothing_to_play": "No streams were returned. Check that your add-ons support this title.",
+            "nothing_to_play": "Your stream add-ons found nothing to play for this title.",
+            "no_stream_addons":
+            "None of your add-ons provides streams for this title. Install a stream add-on in Stremio, then try again.",
+            "addon_permission_required":
+            "Waiting for permission to connect. Allow it in this account's settings, then try again.",
+            "local_files": "Not used: Local Files works only inside the Stremio app.",
+            "legacy_addon": "Not used: this add-on uses Stremio's old add-on protocol, which Spool does not support.",
+            "https_required": "Uses plain HTTP, which Spool allows only on your local network.",
+            "invalid_url": "Not used: this add-on's address is not one Spool can use.",
+            "invalid_manifest": "Not used: this add-on's manifest is not compatible.",
+            "duplicate_addon": "Not used: this add-on is installed twice.",
+            "addon_limit": "Not used: Spool uses at most 32 add-ons from an account.",
+            "invalid_redirect": "This stream redirects to an address Spool cannot play. Choose another stream.",
+            "redirect_limit": "This stream redirects too many times. Choose another stream.",
             "torrent_metadata_unavailable":
             "The server has not returned the torrent file list yet. Wait a moment and retry, or choose another stream.",
             "torrent_no_video_files": "This torrent contains no supported video files. Choose another stream.",

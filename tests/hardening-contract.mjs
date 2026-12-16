@@ -73,7 +73,7 @@ function urlsAndManifests() {
             [Object.assign({}, basic, { catalogs: false }), 'invalid_manifest'],
             [Object.assign({}, basic, { resources: [{ name: 'stream', types: false }] }), 'invalid_manifest'],
             [Object.assign({}, basic, { behaviorHints: { configurationRequired: true } }), 'addon_configuration_required'],
-            [Object.assign({}, basic, { resources: ['unknown'] }), 'unsupported_addon_resources'],
+            [Object.assign({}, basic, { resources: ['unknown'], catalogs: [] }), 'unsupported_addon_resources'],
             [Object.assign({}, basic, { catalogs: [{ id: 'popular', type: 'movie', extra: {} }] }), 'invalid_manifest'],
             [Object.assign({}, basic, { catalogs: [{ id: 'popular', type: 'movie', extra: [null] }] }), 'invalid_manifest']
         ], test => {
@@ -82,7 +82,7 @@ function urlsAndManifests() {
         });
     }).then(() => {
         equal(events.length, 0, 'failed setup emits no private configuration');
-        body = Object.assign({}, basic, { resources: [{ name: 'subtitles', types: ['movie'] }] });
+        body = Object.assign({}, basic, { resources: [{ name: 'subtitles', types: ['movie'] }], catalogs: [] });
         return source.configure(setup, host);
     }).then(result => {
         equal(result.configuration.addons.length, 1, 'subtitle-only add-on accepted');
@@ -195,7 +195,8 @@ function catalogAndEpisodes() {
     const { source, host, requests } = fixture(url => {
         if (url.includes('/catalog/')) {
             const offset = Number(/skip=(\d+)/.exec(url)[1]);
-            if (catalog === 'malformed') return reply({ metas: null });
+            if (catalog === 'malformed') return reply({ metas: {} });
+            if (catalog === 'null') return reply({ metas: null });
             return reply({ metas: catalog === 'repeat' ? entries : entries.slice(offset) });
         }
         if (url.startsWith(addon)) {
@@ -205,7 +206,7 @@ function catalogAndEpisodes() {
         }
         return url.endsWith('/show.json') ? reply({ meta: series }) : reply({ error: 'not found' }, 404);
     }, { addons: [{ url: addon + manifestPath, manifest: Object.assign({}, basic, { catalogs: catalogs }) },
-        { url: second + manifestPath, manifest: Object.assign({}, basic, { resources: ['meta'] }) }] });
+        { url: second + manifestPath, manifest: Object.assign({}, basic, { resources: ['meta'], catalogs: [] }) }] });
     equal(source.libraries().items.length, 1, 'legacy uncallable catalog hidden');
     const parent = source.libraries().items[0].id;
     return source.browse({ parentId: parent, limit: 1 }, host).then(page => {
@@ -230,6 +231,12 @@ function catalogAndEpisodes() {
         equal(requests[3].url.includes('search=' + encodeURIComponent('合法/🎬') + '&skip=0'), true, 'search extra escaping');
         catalog = 'malformed';
         return rejects(() => source.browse({}, host), 'invalid_catalog');
+    }).then(() => {
+        // stremio-core reads a null list as empty, not as a broken catalogue.
+        catalog = 'null';
+        return source.browse({}, host);
+    }).then(page => {
+        equal([page.items, page.exhausted], [[], true], 'a null catalogue list is empty');
     }).then(() => source.seasons({ seriesId: show, limit: 1 }, host)).then(page => {
         equal(page.items.map(item => [item.season, item.title]), [[0, 'Specials']], 'specials and season pagination');
         return source.seasons({ seriesId: show, cursor: page.cursor }, host);
@@ -264,7 +271,7 @@ function mediaAndSubtitles() {
             request: { Authorization: 'first', authorization: 'second' } } } },
         { name: 'Playlist', url: media + '/video.m3u8', behaviorHints: { filename: 'video.mp4' } }];
     const { source, host, logs, requests } = fixture((url, options) => {
-        if (options && options.method === 'HEAD') return head;
+        if (options && options.method === 'HEAD') return typeof head === 'function' ? head(url) : head;
         if (url.includes('/subtitles/')) {
             return url.startsWith(second) ? reply({ error: secret }, 503) : reply(subtitleBody);
         }
@@ -312,11 +319,32 @@ function mediaAndSubtitles() {
         });
     }).then(() => sequence([
         [204, 'media_empty'], [401, 'http_401'], [403, 'http_403'], [429, 'http_429'], [502, 'http_502'],
-        [302, 'redirect_not_allowed'], [501, 'media_head_unsupported']
+        [501, 'media_head_unsupported']
     ], pair => {
         head = { status: pair[0], body: secret, location: second + '/media' };
         return rejects(() => source.resolve(playback, host), pair[1]);
     })).then(() => {
+        // Redirects are followed only between approved hosts, three hops at most, and credentials stay behind.
+        head = { status: 302, body: secret, location: second + '/media' };
+        const before = requests.length;
+        return rejects(() => source.resolve(playback, host), 'redirect_limit').then(() => {
+            equal(requests.slice(before).map(row => row.url), [media + '/film.mp4?token=stream-token',
+                second + '/media', second + '/media', second + '/media'], 'redirects stop after three hops');
+            equal(requests.slice(before + 1).map(row => row.request.headers), [undefined, undefined, undefined],
+                'a redirect to another host drops the stream host credentials');
+        });
+    }).then(() => {
+        head = url => url.startsWith(second) ? { status: 200, body: '', headers: { 'content-type': 'video/mp4', 'content-length': '777' } }
+            : { status: 302, body: secret, location: second + '/media' };
+        return source.resolve(playback, host);
+    }).then(result => {
+        equal([result.url, result.container, result.headers, result.source.sizeBytes], [second + '/media', 'mp4', undefined, 777],
+            'playback uses the final address of an approved redirect');
+        equal(result.streams.map(row => row.url), [second + '/ineligible.vtt'], 'subtitles follow the final address origin');
+        return source.download(Object.assign({ mode: 'original' }, playback), host);
+    }).then(plan => {
+        equal([plan.url, plan.size], [second + '/media', 777], 'downloads use the final address of an approved redirect');
+    }).then(() => {
         head = { status: 200, body: '', headers: { 'content-length': '0' } };
         return rejects(() => source.resolve(playback, host), 'media_empty');
     }).then(() => {
