@@ -40,8 +40,11 @@ membership) write back to the account, each from the entry as Stremio holds it a
 Played on an episode is recorded only for the series' current episode: Stremio's per-episode watched marks are not written. The add-on list refreshes when the account starts and when its settings open; add-ons on
 a host the account has not granted wait there for Spool's consent prompt, one per host. Artwork
 hosts used by the account's add-ons are approved automatically, up to 16. Selecting a stream still
-asks before connecting to a new media host, even an add-on's own host. A stream address that
-redirects (debrid links) is followed for up to three hops: each new host on the way asks the same
+asks before connecting to a new media host, even an add-on's own host. Where Spool grants a media host with its
+registrable domain, one consent covers every HTTPS server under that domain on the default port, such as every
+`*.download.real-debrid.com` server after allowing real-debrid.com. Spool checks the domain against the Public
+Suffix List and grants IP addresses, plain HTTP and hosts directly under a public suffix such as github.io one
+host at a time, as do older Spool versions for every host. A stream address that redirects (debrid links) is followed for up to three hops: each new host on the way asks the same
 consent, the stream's `Authorization` and `Cookie` headers stay with its own host, and playback and
 downloads use the final address. When nothing can play, the stream list shows the account's
 stream add-ons that are skipped or waiting for permission, and says whether no stream add-on is

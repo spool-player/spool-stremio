@@ -163,6 +163,20 @@ FocusScope {
                                                                                     message(code)
                                                                       })
     }
+    // A media host is granted with its registrable domain where Spool can, so one consent covers every download
+    // server of a debrid service, and Spool answers {domain}. Older hosts ignore the option and grant the exact origin.
+    function allowMedia() {
+        return provider.allowOrigin(destination, {
+                                        "domain": true
+                                    }).then(granted => {
+                                        const approval = {
+                                            "origin": destination
+                                        }
+                                        if (granted && typeof granted.domain === "string")
+                                            approval.domain = granted.domain
+                                        return provider.request("approveOrigin", approval)
+                                    })
+    }
     function finish() {
         if (connectionAddon) {
             connect()
@@ -170,12 +184,7 @@ FocusScope {
         }
         busy = true
         error = ""
-        const grant = destinationApproved ? Promise.resolve() : provider.allowOrigin(destination).then(()
-                                                                                                       => provider.request(
-                                                                                                              "approveOrigin",
-                                                                                                              {
-                                                                                                                  "origin": destination
-                                                                                                              }))
+        const grant = destinationApproved ? Promise.resolve() : allowMedia()
         grant.then(() => {
             busy = false
             provider.complete(args())

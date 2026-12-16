@@ -118,6 +118,15 @@ function originUrl(value) {
     if (!/^https?:\/\/[^/?#]+\/?$/i.test(value.trim())) fail('invalid_origin');
     return url.origin;
 }
+// A media grant is an exact origin, or a registrable domain the host granted with every server under it
+// (Spool checks it against the Public Suffix List). A domain covers only HTTPS on the default port outside the
+// local network: a host named exactly the domain or ending in "." and the domain.
+const grantDomain = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+function mediaGrant(value) { return typeof value === 'string' && grantDomain.test(value) ? value : originUrl(value); }
+function covers(domain, destination) {
+    const host = /^https:\/\/([a-z0-9.-]+)$/.exec(destination.origin);
+    return grantDomain.test(domain) && !!host && consentable(destination) && (host[1] === domain || host[1].endsWith('.' + domain));
+}
 function setupUrls(args) {
     if (!Array.isArray(args.addons) || !args.addons.length || args.addons.length > 8) fail('addons_required');
     const urls = args.addons.map(manifestUrl);
@@ -596,10 +605,10 @@ export function createSource(configuration, sourceHost) {
         });
         return result;
     }
-    function originList(values, limit) {
+    function originList(values, limit, read) {
         const result = [];
         if (Array.isArray(values)) values.forEach(value => {
-            try { result.push(originUrl(value)); } catch (_) { }
+            try { result.push((read || originUrl)(value)); } catch (_) { }
         });
         return unique(result).slice(0, limit);
     }
@@ -607,7 +616,7 @@ export function createSource(configuration, sourceHost) {
     try { server = serverUrl(stored.server); } catch (_) { }
     let config = { addons: addonList(stored.addons), server: server, approvedOrigins: originList(stored.approvedOrigins),
         account: draft ? null : saved, pendingAddons: saved ? addonList(stored.pendingAddons) : [],
-        mediaOrigins: saved ? originList(stored.mediaOrigins) : [],
+        mediaOrigins: saved ? originList(stored.mediaOrigins, undefined, mediaGrant) : [],
         artworkOrigins: saved ? originList(stored.artworkOrigins, artworkOriginLimit) : [],
         skipped: saved ? skippedList(stored.skipped) : [] };
     const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map(), catalogues = new Map();
@@ -673,12 +682,14 @@ export function createSource(configuration, sourceHost) {
         cache.set(id, entry);
         return entry.pending;
     }
-    // Account mode trusts add-on hosts for requests, never for media: each media host needs consent once.
+    // Account mode trusts add-on hosts for requests, never for media: each media host, or the registrable domain
+    // Spool granted for it, needs consent once.
     function approved(url) {
         try {
-            const origin = parseUrl(url).origin;
+            const destination = parseUrl(url), origin = destination.origin;
             if (!config.account) return config.approvedOrigins.indexOf(origin) >= 0;
-            return config.mediaOrigins.includes(origin) || !!config.server && parseUrl(config.server).origin === origin;
+            return config.mediaOrigins.some(grant => grant === origin || covers(grant, destination))
+                || !!config.server && parseUrl(config.server).origin === origin;
         } catch (_) { return false; }
     }
     // Spool fetches artwork itself, outside account grants. An account approves the HTTPS artwork
@@ -1549,8 +1560,12 @@ export function createSource(configuration, sourceHost) {
                 return {};
             }
             if (config.account) {
-                if (config.mediaOrigins.includes(origin) && config.approvedOrigins.includes(origin)) return {};
-                config.mediaOrigins = unique(config.mediaOrigins.concat(origin));
+                // A host that grants the whole registrable domain names it; one that does not cover this origin
+                // (or an older host, which names none) leaves the grant to this exact origin.
+                const domain = typeof args.domain === 'string' ? args.domain.toLowerCase() : '';
+                const grant = domain && covers(domain, parseUrl(origin)) ? domain : origin;
+                if (config.mediaOrigins.includes(grant) && config.approvedOrigins.includes(origin)) return {};
+                config.mediaOrigins = unique(config.mediaOrigins.concat(grant));
                 config.approvedOrigins = unique(config.approvedOrigins.concat(origin));
                 sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins, mediaOrigins: config.mediaOrigins });
                 return {};
