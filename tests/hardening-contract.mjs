@@ -271,7 +271,7 @@ function mediaAndSubtitles() {
             request: { Authorization: 'first', authorization: 'second' } } } },
         { name: 'Playlist', url: media + '/video.m3u8', behaviorHints: { filename: 'video.mp4' } }];
     const { source, host, logs, requests } = fixture((url, options) => {
-        if (options && options.method === 'HEAD') return head;
+        if (options && options.method === 'HEAD') return typeof head === 'function' ? head(url) : head;
         if (url.includes('/subtitles/')) {
             return url.startsWith(second) ? reply({ error: secret }, 503) : reply(subtitleBody);
         }
@@ -324,10 +324,26 @@ function mediaAndSubtitles() {
         head = { status: pair[0], body: secret, location: second + '/media' };
         return rejects(() => source.resolve(playback, host), pair[1]);
     })).then(() => {
+        // Redirects are followed only between approved hosts, three hops at most, and credentials stay behind.
         head = { status: 302, body: secret, location: second + '/media' };
-        return rejects(() => source.download(Object.assign({ mode: 'original' }, playback), host), 'redirect_not_allowed');
-    }).then(() => source.resolve(playback, host)).then(result => {
-        equal([result.url, result.container], [media + '/film.mp4?token=stream-token', 'mp4'], 'playback keeps the consented address of a redirect');
+        const before = requests.length;
+        return rejects(() => source.resolve(playback, host), 'redirect_limit').then(() => {
+            equal(requests.slice(before).map(row => row.url), [media + '/film.mp4?token=stream-token',
+                second + '/media', second + '/media', second + '/media'], 'redirects stop after three hops');
+            equal(requests.slice(before + 1).map(row => row.request.headers), [undefined, undefined, undefined],
+                'a redirect to another host drops the stream host credentials');
+        });
+    }).then(() => {
+        head = url => url.startsWith(second) ? { status: 200, body: '', headers: { 'content-type': 'video/mp4', 'content-length': '777' } }
+            : { status: 302, body: secret, location: second + '/media' };
+        return source.resolve(playback, host);
+    }).then(result => {
+        equal([result.url, result.container, result.headers, result.source.sizeBytes], [second + '/media', 'mp4', undefined, 777],
+            'playback uses the final address of an approved redirect');
+        equal(result.streams.map(row => row.url), [second + '/ineligible.vtt'], 'subtitles follow the final address origin');
+        return source.download(Object.assign({ mode: 'original' }, playback), host);
+    }).then(plan => {
+        equal([plan.url, plan.size], [second + '/media', 777], 'downloads use the final address of an approved redirect');
     }).then(() => {
         head = { status: 200, body: '', headers: { 'content-length': '0' } };
         return rejects(() => source.resolve(playback, host), 'media_empty');

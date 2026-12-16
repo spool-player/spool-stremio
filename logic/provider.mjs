@@ -310,6 +310,15 @@ function streamHeaders(hints) {
     })) fail('invalid_stream_headers');
     return headers;
 }
+// An add-on's credentials are for its stream host: a redirect to another host keeps only the other headers.
+function crossOriginHeaders(headers) {
+    if (!headers) return undefined;
+    const kept = {};
+    Object.keys(headers).forEach(name => {
+        if (!/^(authorization|cookie)$/i.test(name)) kept[name] = headers[name];
+    });
+    return Object.keys(kept).length ? kept : undefined;
+}
 function log(host, level, message, fields) { host.log(level, message, fields); }
 function errorCode(error) {
     const message = error && error.message;
@@ -932,24 +941,32 @@ export function createSource(configuration, sourceHost) {
             current(snapshot);
             if (choice.kind === 'Torrent' && (args.file === undefined || args.file === null)) return { pick: { kind: 'torrent', itemId: args.itemId,
                 stream: args.stream, download: !!download } };
-            return target(choice, args.file, host, snapshot).then(result => {
-                current(snapshot);
-                if (!approved(result.url)) return { pick: { kind: 'consent', itemId: args.itemId, stream: args.stream,
-                    file: args.file === undefined ? null : args.file, origin: result.origin, download: !!download } };
-                return request(host, result.url, { method: 'HEAD', headers: result.headers,
+            function consent(origin) {
+                return { pick: { kind: 'consent', itemId: args.itemId, stream: args.stream,
+                    file: args.file === undefined ? null : args.file, origin: origin, download: !!download } };
+            }
+            // Debrid and other resolver links answer with a redirect to their CDN. The player would follow it
+            // unchecked, so it is followed here: each new host needs the same consent as a stream host, and the
+            // player and downloader get the final address.
+            function preflight(url, headers, hops) {
+                return request(host, url, { method: 'HEAD', headers: headers,
                     responseHeaders: ['content-type', 'content-length'] }).then(response => {
                     current(snapshot);
-                    // Debrid and other resolver links answer with a redirect to their CDN. The player follows it
-                    // from the consented address; Spool's downloader cannot, and nothing here contacts the target.
-                    if (isRedirect(response.status)) {
-                        if (download) fail('redirect_not_allowed');
-                        redirectUrl(result.url, response.location);
-                        return subtitles(args, choice, result.origin, host, snapshot).then(tracks => {
-                            current(snapshot);
-                            return { url: result.url, headers: result.headers, container: result.container, streams: tracks,
-                                variantId: result.variantId, playMethod: 'DirectPlay' };
-                        });
-                    }
+                    if (!isRedirect(response.status)) return { response: response, url: url, headers: headers };
+                    if (hops >= 3) fail('redirect_limit');
+                    const destination = redirectUrl(url, response.location);
+                    if (!approved(destination.url)) return { consent: destination.origin };
+                    return preflight(destination.url, destination.origin === parseUrl(url).origin ? headers
+                        : crossOriginHeaders(headers), hops + 1);
+                });
+            }
+            return target(choice, args.file, host, snapshot).then(result => {
+                current(snapshot);
+                if (!approved(result.url)) return consent(result.origin);
+                return preflight(result.url, result.headers, 0).then(final => {
+                    if (final.consent) return consent(final.consent);
+                    const response = final.response, origin = parseUrl(final.url).origin;
+                    result = Object.assign({}, result, { url: final.url, origin: origin, headers: final.headers });
                     if (response.status === 405 || response.status === 501) fail('media_head_unsupported');
                     successful(response);
                     if (response.status === 204 || response.status === 205) fail('media_empty');

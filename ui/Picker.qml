@@ -34,6 +34,7 @@ FocusScope {
             "duplicate_addon": "Not used: this add-on is installed twice.",
             "addon_limit": "Not used: Spool uses at most 32 add-ons from an account.",
             "invalid_redirect": "This stream redirects to an address Spool cannot play. Choose another stream.",
+            "redirect_limit": "This stream redirects too many times. Choose another stream.",
             "torrent_metadata_unavailable":
             "The server has not returned the torrent file list yet. Wait a moment and retry, or choose another stream.",
             "torrent_no_video_files": "This torrent contains no supported video files. Choose another stream.",

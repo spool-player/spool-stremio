@@ -36,8 +36,9 @@ only for the series' current episode: Stremio's per-episode watched marks are no
 a host the account has not granted wait there for Spool's consent prompt, one per host. Artwork
 hosts used by the account's add-ons are approved automatically, up to 16. Selecting a stream still
 asks before connecting to a new media host, even an add-on's own host. A stream address that
-redirects (debrid links) plays from the approved address and the player follows the redirect;
-downloads of such links are refused. When nothing can play, the stream list shows the account's
+redirects (debrid links) is followed for up to three hops: each new host on the way asks the same
+consent, the stream's `Authorization` and `Cookie` headers stay with its own host, and playback and
+downloads use the final address. When nothing can play, the stream list shows the account's
 stream add-ons that are skipped or waiting for permission, and says whether no stream add-on is
 installed or the installed ones found nothing; torrents without a streaming server stay listed,
 disabled. Titles that no stream add-on can serve are marked as lookups (`playable: false`), so
