@@ -11,8 +11,23 @@ FocusScope {
     property string error: ""
     property var reviewOrigins: []
     property string reviewDescription: ""
+    // signIn: the default login; manual: add-on URLs; account: settings of a signed-in account.
+    property string view: root.provider && root.provider.role === "settings" ? "loading" : "signIn"
+    property var account: ({})
+    property string status: ""
     readonly property var listedOrigins: visibleOrigins()
+    readonly property bool reconnecting: !!root.provider && !!root.provider.arguments && !!root.provider.arguments.setupContext
+                                         && root.provider.arguments.setupContext.purpose === "reconnect"
+    readonly property var pendingOrigins: unique((root.account.pending || []).map(addon => addon.origin).concat(
+                                                     root.account.connections || []))
     function back() {
+        if (root.view === "manual" && root.provider.role === "login" && !addons.activeFocus && !images.activeFocus &&
+                !root.busy) {
+            root.error = ""
+            root.view = "signIn"
+            InputKeys.focus(emailField)
+            return true
+        }
         if (!addons.activeFocus && !images.activeFocus)
             return false
         Qt.inputMethod.hide()
@@ -61,13 +76,117 @@ FocusScope {
             "http_403": "The server denied access. Check the add-on configuration or server access settings.",
             "http_429": "The server is rate limiting requests. Wait a moment and try again.",
             "configuration_changed":
-            "These settings changed while validation was running. Review the addresses and try again."
+            "These settings changed while validation was running. Review the addresses and try again.",
+            "credentials_required": "Enter the email and password of your Stremio account.",
+            "wrong_credentials": "Stremio did not accept this email and password. Check them and try again.",
+            "stremio_error": "Stremio could not complete this request. Try again later.",
+            "sign_in_required": "Sign in to your Stremio account first.",
+            "source_changed": "The sign-in was interrupted. Try again."
+        }
+        if (root.view !== "manual") {
+            if (code === "http_401")
+                return "Your Stremio session has ended. Sign in again when Spool asks, or remove and add this account."
+            if (code === "origin_denied")
+                return "Connection permission was not granted."
+            if (code === "invalid_response")
+                return "Stremio returned an unexpected response. Try again later."
+            if (code === "network_error")
+                return "Could not reach Stremio. Check your connection and try again."
         }
         const status = /^http_([1-5][0-9]{2})$/.exec(code)
         if (Object.prototype.hasOwnProperty.call(messages, code))
             return messages[code]
         return status ? "The server returned HTTP " + status[1] + ". Check its URL and access settings." :
                         "Could not validate these settings. Check the URLs and try again."
+    }
+    function unique(values) {
+        return values.filter((value, index) => values.indexOf(value) === index)
+    }
+    function grant(origins) {
+        let chain = Promise.resolve()
+        origins.forEach(origin => {
+            chain = chain.then(() => root.provider.allowOrigin(origin))
+        })
+        return chain
+    }
+    function failed(code) {
+        root.busy = false
+        root.status = ""
+        root.error = root.message(code)
+    }
+    // The password goes straight to the provider, which sends it only to Stremio; nothing returns it.
+    function signIn() {
+        if (root.busy)
+            return
+        root.busy = true
+        root.error = ""
+        root.status = "Signing in…"
+        const credentials = {
+            "email": emailField.text.trim(),
+            "password": passwordField.text
+        }
+        root.provider.request("signIn", credentials).then(root.connectAccount).then(() => root.provider.request(
+                                                                                              "finishSignIn", {})).then(
+                    root.signedIn, code => {
+                        if (code === "wrong_credentials")
+                            passwordField.text = ""
+                        root.failed(code)
+                    })
+    }
+    // Hosts of the account's add-ons, then the catalogue hosts they redirect to: login grants ask nothing.
+    function connectAccount(result) {
+        root.status = "Connecting " + result.addons + (result.addons === 1 ? " add-on…" : " add-ons…")
+        return root.grant(result.origins).then(() => root.provider.request("inspectAccount", {})).then(inspected
+                                                                                                       => root.grant(
+                                                                                                              inspected.origins))
+    }
+    function signedIn(result) {
+        root.busy = false
+        passwordField.text = ""
+        root.provider.complete(result)
+    }
+    function showAccount(result) {
+        root.account = result
+        root.view = "account"
+    }
+    // A saved account's new hosts need the viewer's consent: Spool prompts once per host.
+    function approveConnection(origin) {
+        return root.provider.allowOrigin(origin).then(() => root.provider.request("approveOrigin", {
+                                                                                      "origin": origin,
+                                                                                      "purpose": "connection"
+                                                                                  }))
+    }
+    function allowPending() {
+        root.busy = true
+        root.error = ""
+        let chain = Promise.resolve()
+        root.pendingOrigins.forEach(origin => {
+            chain = chain.then(() => root.approveConnection(origin))
+        })
+        chain.then(() => root.provider.request("refreshAccount", {})).then(result => {
+            root.busy = false
+            root.showAccount(result)
+        }, root.failed)
+    }
+    function storeServer(result) {
+        const allowed = result.origin ? root.provider.allowOrigin(result.origin) : Promise.resolve()
+        return allowed.then(() => root.provider.request("saveServer", {
+                                                            "server": result.server
+                                                        }))
+    }
+    function saveAccount() {
+        if (accountServer.text.trim() === (root.account.server || "")) {
+            root.provider.complete({})
+            return
+        }
+        root.busy = true
+        root.error = ""
+        root.provider.request("validateServer", {
+                                  "server": accountServer.text.trim()
+                              }).then(root.storeServer).then(() => {
+                                  root.busy = false
+                                  root.provider.complete({})
+                              }, root.failed)
     }
     function lines(text) {
         return text.split(/\n/).map(value => value.trim()).filter(value => value.length > 0)
@@ -128,9 +247,25 @@ FocusScope {
         })
     }
     Component.onCompleted: {
+        if (root.provider.role === "login")
+            InputKeys.focus(emailField)
         if (root.provider.role === "settings") {
             busy = true
             root.provider.request("configuration", {}).then(result => {
+                if (result.mode === "account") {
+                    root.showAccount(result)
+                    accountServer.text = result.server || ""
+                    // Picks up add-ons installed or removed in Stremio since the account last refreshed.
+                    root.provider.request("refreshAccount", {}).then(refreshed => {
+                        busy = false
+                        root.showAccount(refreshed)
+                    }, code => {
+                        busy = false
+                        error = message(code)
+                    })
+                    return
+                }
+                root.view = "manual"
                 addons.text = result.configuration.addons.map(addon => addon.url).join("\n")
                 serverField.text = result.configuration.server || ""
                 const serviceOrigins = result.configuration.addons.map(addon => addon.url.match(/^https?:\/\/[^/]+/)[0])
@@ -149,6 +284,187 @@ FocusScope {
     ScrollView {
         anchors.fill: parent
         contentWidth: availableWidth
+        visible: root.view === "signIn"
+        ColumnLayout {
+            width: parent.width
+            spacing: Metrics.scaled(12)
+            AppText {
+                text: root.reconnecting ? "Sign in to Stremio again" : "Sign in to Stremio"
+                font.pixelSize: Metrics.titleSizePx
+                font.weight: Font.DemiBold
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                text: "Use the account you sign in with at web.stremio.com. Spool sets up your add-ons, library and watch progress from it. Your password goes only to Stremio and is not saved."
+                wrapMode: Text.WordWrap
+            }
+            TextFieldRow {
+                id: emailField
+                Layout.fillWidth: true
+                label: "Email"
+                enabled: !root.busy
+                inputMethodHints: Qt.ImhEmailCharactersOnly | Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+                KeyNavigation.tab: passwordField
+                KeyNavigation.backtab: urlsButton
+                onAccepted: InputKeys.focus(passwordField)
+            }
+            TextFieldRow {
+                id: passwordField
+                Layout.fillWidth: true
+                label: "Password"
+                echoMode: TextInput.Password
+                enabled: !root.busy
+                inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+                                  | Qt.ImhHiddenText
+                KeyNavigation.tab: signInButton
+                KeyNavigation.backtab: emailField
+                onAccepted: root.signIn()
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                text: "Selecting a stream still asks before Spool connects to a new media host. Torrents need your own streaming server, which you can add in this account's settings."
+                wrapMode: Text.WordWrap
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                visible: root.error.length > 0
+                text: root.error
+                wrapMode: Text.WordWrap
+            }
+            SecondaryText {
+                visible: root.busy
+                text: root.status
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                ActionButton {
+                    text: "Cancel"
+                    kind: "flat"
+                    onClicked: root.provider.close()
+                }
+                ActionButton {
+                    id: signInButton
+                    text: "Sign in"
+                    enabled: !root.busy && emailField.text.trim().length > 0 && passwordField.text.length > 0
+                    KeyNavigation.tab: urlsButton
+                    KeyNavigation.backtab: passwordField
+                    onClicked: root.signIn()
+                }
+            }
+            ActionButton {
+                id: urlsButton
+                text: "Use add-on URLs instead"
+                kind: "flat"
+                enabled: !root.busy
+                KeyNavigation.tab: emailField
+                KeyNavigation.backtab: signInButton
+                onClicked: {
+                    root.error = ""
+                    root.view = "manual"
+                    InputKeys.focus(addons)
+                }
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                text: "Without an account, paste the manifest link of each add-on you trust."
+                wrapMode: Text.WordWrap
+            }
+        }
+    }
+    ScrollView {
+        anchors.fill: parent
+        contentWidth: availableWidth
+        visible: root.view === "account"
+        ColumnLayout {
+            width: parent.width
+            spacing: Metrics.scaled(12)
+            AppText {
+                text: "Stremio account"
+                font.pixelSize: Metrics.titleSizePx
+                font.weight: Font.DemiBold
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                text: "Signed in as " + (root.account.email || "your Stremio account")
+                wrapMode: Text.WordWrap
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                text: "Add-ons, their order and your library come from your Stremio account. Install, remove or reorder add-ons in Stremio: Spool picks up changes when it starts and when you open this page."
+                wrapMode: Text.WordWrap
+            }
+            AppText {
+                text: "Add-ons"
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                text: (root.account.addons || []).length > 0 ? (root.account.addons || []).map(addon => addon.name).join(
+                                                                   "\n") : "No add-ons Spool can use yet."
+                wrapMode: Text.WordWrap
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                visible: (root.account.skipped || 0) > 0
+                text: root.account.skipped + (root.account.skipped === 1 ? " add-on is" : " add-ons are")
+                      + " skipped: Spool cannot use it here (for example local files, or an add-on that needs configuring first)."
+                wrapMode: Text.WordWrap
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                visible: root.pendingOrigins.length > 0
+                text: "New in your account, waiting for permission to connect:\n" + (root.account.pending || []).map(
+                          addon => addon.name + " (" + addon.origin + ")").concat(root.account.connections || []).join(
+                          "\n") + "\nSpool asks once for each new host. Other hosts stay blocked."
+                wrapMode: Text.WordWrap
+            }
+            ActionButton {
+                text: root.pendingOrigins.length === 1 ? "Allow this connection" : "Allow these connections"
+                visible: root.pendingOrigins.length > 0
+                enabled: !root.busy
+                onClicked: root.allowPending()
+            }
+            TextFieldRow {
+                id: accountServer
+                Layout.fillWidth: true
+                label: "Streaming server (optional)"
+                placeholderText: "http://localhost:11470"
+                enabled: !root.busy
+                inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText | Qt.ImhUrlCharactersOnly
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                text: "HTTP streams play directly. Torrents require your external Stremio-compatible streaming server. On a TV or phone, localhost means that device, not your computer. Selecting a stream asks before connecting to a new media host."
+                wrapMode: Text.WordWrap
+            }
+            SecondaryText {
+                Layout.fillWidth: true
+                visible: root.error.length > 0
+                text: root.error
+                wrapMode: Text.WordWrap
+            }
+            SecondaryText {
+                visible: root.busy
+                text: "Checking your Stremio account…"
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                ActionButton {
+                    text: "Cancel"
+                    kind: "flat"
+                    onClicked: root.provider.close()
+                }
+                ActionButton {
+                    text: "Save"
+                    enabled: !root.busy
+                    onClicked: root.saveAccount()
+                }
+            }
+        }
+    }
+    ScrollView {
+        anchors.fill: parent
+        contentWidth: availableWidth
+        visible: root.view === "manual"
         ColumnLayout {
             width: parent.width
             spacing: Metrics.scaled(12)
@@ -162,6 +478,17 @@ FocusScope {
                 Layout.fillWidth: true
                 text: "Add trusted add-ons to browse and search their catalogues. No add-ons are installed by default, and Spool does not run a torrent engine."
                 wrapMode: Text.WordWrap
+            }
+            ActionButton {
+                text: "Sign in with a Stremio account instead"
+                kind: "flat"
+                visible: root.provider && root.provider.role === "login"
+                enabled: !root.busy
+                onClicked: {
+                    root.error = ""
+                    root.view = "signIn"
+                    InputKeys.focus(emailField)
+                }
             }
             AppText {
                 text: "Add-on manifest URLs — one per line"
