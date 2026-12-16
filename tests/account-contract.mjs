@@ -225,10 +225,13 @@ function inspectionBounds() {
     const f = fixture(), http = f.host.http;
     let budget = 0;
     f.collection = [collection[0], collection[5], { transportUrl: 'https://slow.example/manifest.json',
-        manifest: Object.assign({}, keyedManifest, { id: 'slow', name: 'Slow' }) }];
+        manifest: Object.assign({}, keyedManifest, { id: 'slow', name: 'Slow' }) }, { transportUrl: 'https://lan.example/manifest.json',
+        manifest: Object.assign({}, keyedManifest, { id: 'lan', name: 'LAN' }) }];
     f.host.http = (url, request) => {
         if (url.startsWith('https://slow.example/')) return new Promise(() => undefined);
         if (url.startsWith(catalogues + '/catalog/')) return Promise.resolve({ status: 302, body: '', location: 'http://192.168.1.20:8080/top.json' });
+        // HTTPS does not make a local-network host one to grant unasked.
+        if (url.startsWith('https://lan.example/catalog/')) return Promise.resolve({ status: 302, body: '', location: 'https://192.168.1.20/top.json' });
         return http(url, request);
     };
     f.host.delay = milliseconds => {
@@ -244,6 +247,7 @@ function inspectionBounds() {
         }).then(() => {
             const configuration = f.events.find(event => event.type === 'configuration').payload;
             check(configuration.approvedOrigins.indexOf('http://192.168.1.20:8080') < 0, 'private-network host not trusted');
+            check(configuration.approvedOrigins.indexOf('https://192.168.1.20') < 0, 'private-network HTTPS host not trusted');
         });
 }
 

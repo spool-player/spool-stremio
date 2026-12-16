@@ -14,19 +14,20 @@ Install from `https://github.com/spool-player/spool-stremio` in Spool's provider
 
 ### Stremio account (default)
 
-Enter the email and password you use at web.stremio.com. The password goes only to
-`api.strem.io` (the manifest's one pre-approved origin) and is never stored, logged or returned
-to the screen; the account keeps only Stremio's session key and the email for display. Signing in
-takes the account's add-ons in its order (up to 32) and grants their hosts, and the HTTPS companion
-catalogue hosts their first catalogues redirect to within a few seconds, with no further questions;
-other redirect hosts wait for consent in the account's settings. Add-ons are read as stremio-core
-reads them: catalogues need no `catalog` resource, any number are accepted (Spool keeps 32 per add-on
-and 96 in all, never at the cost of a stream add-on), and `configurationRequired` only matters when
-setting up add-on URLs by hand, because Stremio uses an installed add-on regardless. Add-ons Spool
-cannot use are skipped, and the account's settings name each with its reason (it is also logged by
-name and code): Local Files, the legacy `/stremio/v1` protocol, plain-HTTP public hosts, add-ons
-without catalogue/metadata/stream/subtitle resources, unreadable manifests, duplicates and add-ons
-past 32. Transport URLs may keep a query string; it follows each resource path as in stremio-core.
+Enter the email and password you use at web.stremio.com. The password goes only to `api.strem.io`
+(the manifest's one pre-approved origin) and is never stored, logged or returned to the screen; the
+account keeps only Stremio's session key and the email for display. Signing in takes the account's
+add-ons in its order (up to 32) and grants their hosts, and the companion catalogue hosts (HTTPS,
+outside the local network) their first catalogues redirect to within a few seconds, with no further
+questions; other such redirect hosts wait for consent in the account's settings. Add-ons are read as
+stremio-core reads them: catalogues need no `catalog` resource, any number are accepted (Spool keeps
+32 per add-on and 96 in all, never at the cost of a stream add-on), and `configurationRequired` only
+matters when setting up add-on URLs by hand, because Stremio uses an installed add-on regardless.
+Add-ons Spool cannot use are skipped, and the account's settings name each with its reason (it is
+also logged by name and code): Local Files, the legacy `/stremio/v1` protocol, plain-HTTP public
+hosts, add-ons without catalogue/metadata/stream/subtitle resources, unreadable manifests,
+duplicates and add-ons past 32. Transport URLs may keep a query string; it follows each resource
+path as in stremio-core.
 
 The account has one library, **Stremio**, with your saved items and their progress; add-on
 catalogues are Home rows (`placement: "home"`, shown as libraries by Spool versions that predate
@@ -122,12 +123,14 @@ to discard its native grants. Editing trusted image/media origins also restricts
 own returned URLs. Origin approval allows any account request to that exact origin, not merely
 one file.
 Add-on GET redirects are bounded to three hops and follow only same-origin or already explicitly
-approved exact origins. Unapproved destinations are never fetched. An add-on set up by URL that
+approved exact origins. Unapproved destinations are never fetched. An add-on that
 answers from another HTTPS host outside the local network (some answer their manifest and streams
 with a redirect to a second deployment) names that host for consent instead: setup lists it with
 the other discovered connections, the stream picker offers to allow it and then lists the streams
-again, and settings list hosts met since setup. Plain-HTTP and local-network destinations are
-refused. Media preflight redirects are handled more strictly, as below.
+again, and settings list hosts met since setup. Plain-HTTP and local-network destinations
+(private, special-purpose and non-global IPv6 addresses, single-label and network-only names such
+as `.local`, `.lan` or `.internal`) are refused in both modes. Media preflight redirects are
+handled more strictly, as below.
 
 Media is preflighted with HEAD and redirects are rejected rather than silently authorizing a new
 host. Servers rejecting HEAD return an explicit unsupported-preflight error; select another

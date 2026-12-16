@@ -245,13 +245,18 @@ function redirectUrl(url, location) {
 }
 // Spool may ask for a redirect host by name only when it is HTTPS outside the local network: an add-on must not be
 // able to steer requests to plain HTTP or into the viewer's network. Stricter than parseUrl's local, which decides
-// where plain HTTP is allowed: names that only resolve inside a network, 0.0.0.0/8, [::], IPv4-mapped IPv6 and
-// carrier-grade NAT count too.
+// where plain HTTP is allowed: single-label and network-only names, special-purpose IPv4 ranges and any IPv6 address
+// outside global unicast (2000::/3: not ::, IPv4-mapped or -compatible, NAT64, site-local or multicast) count too.
 function consentable(destination) {
+    if (!destination.origin.startsWith('https://') || destination.local) return false;
     const host = destination.origin.slice('https://'.length).replace(/:\d+$/, '').replace(/\.$/, '');
-    return destination.origin.startsWith('https://') && !destination.local
-        && !/(^|\.)(local|localhost|internal|lan|home\.arpa)$/.test(host) && !/^\[::(ffff:.*)?\]$/.test(host)
-        && !/^(0|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(host);
+    if (host.startsWith('[')) return /^\[[23][0-9a-f]{3}:/.test(host);
+    const ipv4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
+    if (ipv4) {
+        const a = Number(ipv4[1]), b = Number(ipv4[2]);
+        return !(a === 0 || a === 100 && b >= 64 && b <= 127 || a === 192 && b === 0 || a === 198 && (b === 18 || b === 19) || a >= 224);
+    }
+    return host.indexOf('.') > 0 && !/(^|\.)(local|localhost|localdomain|internal|intranet|lan|home|corp|private|home\.arpa)$/.test(host);
 }
 function request(host, url, options) {
     return Promise.resolve().then(() => host.http(url, options)).then(response => {
@@ -559,12 +564,11 @@ export function createSource(configuration, sourceHost) {
             approvedOrigins: value.approvedOrigins, mediaOrigins: value.mediaOrigins, artworkOrigins: value.artworkOrigins,
             skipped: value.skipped };
     }
-    // A host an add-on redirected to waits for the viewer's consent. An account's settings list any such host, as
-    // they always have; add-ons set up by URL, and the stream picker in either mode, only offer HTTPS hosts outside
-    // the local network.
+    // A host an add-on redirected to waits for the viewer's consent, in settings and the stream picker alike, only
+    // when it is HTTPS outside the local network: a granted connection holds in every add-on's requests.
     function block(destination) {
         const origin = destination.origin;
-        if (config.approvedOrigins.includes(origin) || !config.account && !consentable(destination)) return false;
+        if (config.approvedOrigins.includes(origin) || !consentable(destination)) return false;
         if (!blocked.includes(origin)) {
             if (blocked.length >= companionLimit) return false;
             blocked = blocked.concat(origin);
@@ -575,7 +579,7 @@ export function createSource(configuration, sourceHost) {
         current(snapshot);
         const allowed = snapshot.approvedOrigins.concat(parseUrl(addon.url).origin);
         return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed, 0, destination => {
-            if (block(destination) && waiting && consentable(destination)) waiting(destination.origin);
+            if (block(destination) && waiting) waiting(destination.origin);
         }).then(response => {
             current(snapshot);
             return response;
@@ -1396,7 +1400,7 @@ export function createSource(configuration, sourceHost) {
         },
         // Step 2, once those hosts are granted: name the companion catalogue hosts their catalogues redirect to.
         // Bounded so slow add-ons cannot fail sign-in; a host found later waits for consent in settings.
-        // Only HTTPS hosts are granted unasked: a redirect never opens a private-network address.
+        // Only HTTPS hosts outside the local network are granted unasked: a redirect never opens a private-network address.
         inspectAccount: (args, host) => {
             const attempt = signin;
             if (!attempt) fail('sign_in_required');
@@ -1414,7 +1418,7 @@ export function createSource(configuration, sourceHost) {
             return (host.delay ? Promise.race([probes, host.delay(inspectMs)]) : probes).then(() => {
                 expired = true;
                 if (signin !== attempt) fail('configuration_changed');
-                attempt.companions = unique(found.filter(origin => origin && origin.startsWith('https://'))).slice(0, companionLimit);
+                attempt.companions = unique(found.filter(origin => origin && consentable(parseUrl(origin)))).slice(0, companionLimit);
                 return { origins: attempt.companions };
             });
         },

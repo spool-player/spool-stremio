@@ -172,7 +172,9 @@ function redirectingAddon() {
         // Plain HTTP, local-network addresses and names, carrier-grade NAT and 0.0.0.0 are never offered.
         return sequence(['http://192.168.1.20', 'https://192.168.1.20', 'https://[fd00::1]', 'https://[::]', 'https://[::ffff:c0a8:114]',
             'https://0.0.0.0', 'https://100.64.0.10',
-            'https://nas.local', 'https://media.home.arpa', 'https://router.lan', 'https://db.internal'], value => {
+            'https://nas.local', 'https://media.home.arpa', 'https://router.lan', 'https://nas', 'https://router.localdomain',
+            'https://[::7f00:1]', 'https://[64:ff9b::7f00:1]', 'https://[fec0::1]', 'https://[ff02::1]', 'https://224.0.0.1',
+            'https://198.18.0.1', 'https://db.internal'], value => {
             target = value;
             source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
             return rejects(() => source.streams({ itemId: film }, host), 'redirect_origin_not_allowed').then(() => {
@@ -181,12 +183,19 @@ function redirectingAddon() {
             });
         });
     }).then(() => {
-        // An account's settings list such a host for consent, as before; the picker does not offer it.
+        // Nor does an account's settings offer it: a granted connection would hold for every add-on.
         source = createSource({ account: { authKey: 'session', user: 'viewer' }, addons: [{ url: front + manifestPath, manifest: archive }],
             approvedOrigins: [front] }, host);
         return rejects(() => source.streams({ itemId: film }, host), 'redirect_origin_not_allowed');
     }).then(() => {
-        equal(source.configuration({}).connections, ['https://db.internal'], 'account settings still list it');
+        equal(source.configuration({}).connections, [], 'account settings do not list it');
+        return rejects(() => source.approveOrigin({ origin: 'https://db.internal', purpose: 'connection' }), 'invalid_origin');
+    }).then(() => sequence(['https://203.0.113.9', 'https://[2001:db8::1]', 'https://media.example:8443'], value => {
+        // Public HTTPS addresses and ports are offered.
+        target = value;
+        source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
+        return streams(source).then(rows => equal(rows, [['Archive', 'Add-on', true, 'connection_required', value]], value + ' is offered'));
+    })).then(() => {
         // A first catalogue's companion host is offered on the same terms.
         catalogue = Object.assign({}, archive, { resources: ['catalog', 'stream'], catalogs: [{ type: 'movie', id: 'top' }] });
         target = 'http://192.168.1.20';
