@@ -102,3 +102,35 @@ export const classics = { transportUrl: "https://lu70707.github.io/stremio-class
         {"type": "movie", "id": "ia-classics", "name": "Classic Films 1900-1999", "extra": [{"name": "genre", "options": ["1910s", "1920s"]}, {"name": "skip"}]}
     ]} };
 export const collection = [cinemeta, local, opensubtitlesLegacy, opensubtitlesV3, watchhub, youtube, publicDomainMovies, torrentio, torrentioDebrid, comet, mediafusion, tmdb, animeKitsu, streamingCatalogs, aiostreams];
+
+// The same add-ons as a Stremio account stores them. stremio-core (src/types/addon/manifest.rs) saves every
+// manifest it installs through serde without skip_serializing_if: an absent optional field is written as null
+// (contactEmail, description, logo, background, idPrefixes, a resource's types and idPrefixes, a catalogue's name),
+// fields it does not know are dropped, and every extra property and behaviour hint is spelled out. A catalogue
+// with an "extra" list keeps only that list; one without keeps empty extraRequired/extraSupported lists.
+// Torrentio declares its ID prefixes per resource, so its stored manifest has "idPrefixes": null.
+export const stored = {
+    torrentioDebrid: { transportUrl: "https://torrentio.strem.fun/realdebrid=fixture-key/manifest.json", flags: {"official": false, "protected": false},
+        manifest: {"id": "com.stremio.torrentio.addon", "version": "0.0.15", "name": "Torrentio RD", "contactEmail": null, "description": "Provides torrent streams from scraped torrent providers. … and RealDebrid enabled.", "logo": "https://torrentio.strem.fun/images/logo_v1.png", "background": "https://torrentio.strem.fun/images/background_v1.jpg", "types": ["movie", "series", "anime", "other"], "resources": [{"name": "stream", "types": ["movie", "series", "anime"], "idPrefixes": ["tt", "kitsu"]}, {"name": "meta", "types": ["other"], "idPrefixes": ["realdebrid"]}], "idPrefixes": null, "catalogs": [
+            {"id": "torrentio-realdebrid", "type": "other", "name": "RealDebrid", "extra": [{"name": "skip", "isRequired": false, "options": [], "optionsLimit": 1}]}
+        ], "addonCatalogs": [], "behaviorHints": {"adult": false, "p2p": false, "configurable": true, "configurationRequired": false, "epgProvider": false}} },
+    cinemeta: { transportUrl: "https://v3-cinemeta.strem.io/manifest.json", flags: {"official": true, "protected": true},
+        manifest: {"id": "com.linvo.cinemeta", "version": "3.0.14", "name": "Cinemeta", "contactEmail": null, "description": "The official addon for movie and series catalogs", "logo": null, "background": null, "types": ["movie", "series"], "resources": ["catalog", "meta", "addon_catalog"], "idPrefixes": ["tt"], "catalogs": [
+            {"id": "top", "type": "movie", "name": "Popular", "extra": [{"name": "genre", "isRequired": false, "options": ["Action", "Adventure"], "optionsLimit": 1}, {"name": "search", "isRequired": false, "options": [], "optionsLimit": 1}, {"name": "skip", "isRequired": false, "options": [], "optionsLimit": 1}]},
+            {"id": "top", "type": "series", "name": "Popular", "extra": [{"name": "genre", "isRequired": false, "options": ["Action", "Adventure"], "optionsLimit": 1}, {"name": "search", "isRequired": false, "options": [], "optionsLimit": 1}, {"name": "skip", "isRequired": false, "options": [], "optionsLimit": 1}]},
+            {"id": "year", "type": "movie", "name": "New", "extra": [{"name": "genre", "isRequired": true, "options": ["2026", "2025"], "optionsLimit": 1}, {"name": "skip", "isRequired": false, "options": [], "optionsLimit": 1}]},
+            {"id": "imdbRating", "type": "movie", "name": "Featured", "extra": [{"name": "genre", "isRequired": false, "options": ["Action", "Adventure"], "optionsLimit": 1}, {"name": "skip", "isRequired": false, "options": [], "optionsLimit": 1}]},
+            {"id": "last-videos", "type": "series", "name": "Last videos", "extra": [{"name": "lastVideosIds", "isRequired": true, "options": [], "optionsLimit": 100}]}
+        ], "addonCatalogs": [
+            {"id": "official", "type": "all", "name": "Official", "extraRequired": [], "extraSupported": []},
+            {"id": "community", "type": "all", "name": "Community", "extraRequired": [], "extraSupported": []}
+        ], "behaviorHints": {"adult": false, "p2p": false, "configurable": false, "configurationRequired": false, "epgProvider": false}} },
+    opensubtitlesV3: { transportUrl: "https://opensubtitles-v3.strem.io/manifest.json", flags: {"official": true, "protected": false},
+        manifest: {"id": "org.stremio.opensubtitlesv3", "version": "1.0.0", "name": "OpenSubtitles v3", "contactEmail": null, "description": "OpenSubtitles v3 Addon for Stremio", "logo": "http://www.strem.io/images/addons/opensubtitles-logo.png", "background": null, "types": ["movie", "series"], "resources": ["subtitles"], "idPrefixes": ["tt"], "catalogs": [], "addonCatalogs": [], "behaviorHints": {"adult": false, "p2p": false, "configurable": false, "configurationRequired": false, "epgProvider": false}} },
+    streamingCatalogs: { transportUrl: "https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club/manifest.json", flags: {"official": false, "protected": false},
+        manifest: {"id": "pw.ers.netflix-catalog", "version": "1.1.1", "name": "Streaming Catalogs", "contactEmail": null, "description": "Trending movies and series on Netflix, HBO Max, Disney+, Apple TV+ and more.", "logo": "https://play-lh.googleusercontent.com/netflix-catalog-logo", "background": null, "types": ["movie", "series"], "resources": ["catalog"], "idPrefixes": ["tt"], "catalogs": [
+            {"id": "nfx", "type": "movie", "name": "Netflix", "extraRequired": [], "extraSupported": []},
+            {"id": "nfx", "type": "series", "name": "Netflix", "extraRequired": [], "extraSupported": []},
+            {"id": "hbm", "type": "movie", "name": "HBO Max", "extraRequired": [], "extraSupported": []}
+        ], "addonCatalogs": [], "behaviorHints": {"adult": false, "p2p": false, "configurable": true, "configurationRequired": false, "epgProvider": false}} }
+};

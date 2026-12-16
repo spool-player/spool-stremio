@@ -20,13 +20,16 @@ account keeps only Stremio's session key and the email for display. Signing in t
 add-ons in its order (up to 32) and grants their hosts, and the companion catalogue hosts (HTTPS,
 outside the local network) their first catalogues redirect to within a few seconds, with no further
 questions; other such redirect hosts wait for consent in the account's settings. Add-ons are read as
-stremio-core reads them: catalogues need no `catalog` resource, any number are accepted (Spool keeps
+stremio-core reads them: the account stores each manifest with every absent optional field written as
+`null` (such as Torrentio's `idPrefixes`, which it declares per resource), and `null` counts as absent;
+catalogues need no `catalog` resource, any number are accepted (Spool keeps
 32 per add-on and 96 in all, never at the cost of a stream add-on), and `configurationRequired` only
 matters when setting up add-on URLs by hand, because Stremio uses an installed add-on regardless.
 Add-ons Spool cannot use are skipped, and the account's settings name each with its reason (it is
 also logged by name and code): Local Files, the legacy `/stremio/v1` protocol, plain-HTTP public
-hosts, add-ons without catalogue/metadata/stream/subtitle resources, unreadable manifests,
-duplicates and add-ons past 32. Transport URLs may keep a query string; it follows each resource
+hosts, add-ons without catalogue/metadata/stream/subtitle resources, manifests with a part Spool cannot
+read (named by part, such as resources or catalogues, with the field in the log), duplicates and add-ons
+past 32. Transport URLs may keep a query string; it follows each resource
 path as in stremio-core.
 
 The account has one library, **Stremio**, with your saved items and their progress; add-on

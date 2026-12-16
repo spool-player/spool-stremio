@@ -62,6 +62,13 @@ FocusScope {
             "https_required": "Public servers require HTTPS. HTTP is allowed only on a local network or this device.",
             "invalid_origin": "Additional permissions need an origin only, such as https://images.example.org.",
             "invalid_manifest": "The add-on did not return a compatible Stremio manifest.",
+            "invalid_manifest_id": "The add-on's manifest has no usable ID.",
+            "invalid_manifest_name": "The add-on's manifest has no usable name.",
+            "invalid_manifest_types": "The add-on's manifest lists its content types in a form Spool cannot read.",
+            "invalid_manifest_resources": "The add-on's manifest lists its resources in a form Spool cannot read.",
+            "invalid_manifest_id_prefixes": "The add-on's manifest lists its ID prefixes in a form Spool cannot read.",
+            "invalid_manifest_catalogs": "The add-on's manifest lists its catalogues in a form Spool cannot read.",
+            "invalid_manifest_behavior_hints": "The add-on's manifest has behaviour hints in a form Spool cannot read.",
             "addon_configuration_required":
             "Configure this add-on in your browser first, then paste the full manifest link it provides.",
             "unsupported_addon_resources":
@@ -112,8 +119,16 @@ FocusScope {
             "invalid_url": "its address is not one Spool can use",
             "unsupported_addon_resources": "offers no catalogues, streams or subtitles Spool can use",
             "invalid_manifest": "its manifest is not compatible",
+            "invalid_manifest_id": "its manifest has no usable ID",
+            "invalid_manifest_name": "its manifest has no usable name",
+            "invalid_manifest_types": "its manifest's content types cannot be read",
+            "invalid_manifest_resources": "its manifest's resources cannot be read",
+            "invalid_manifest_id_prefixes": "its manifest's ID prefixes cannot be read",
+            "invalid_manifest_catalogs": "its manifest's catalogues cannot be read",
+            "invalid_manifest_behavior_hints": "its manifest's behaviour hints cannot be read",
             "duplicate_addon": "installed twice",
-            "addon_limit": "Spool uses at most 32 add-ons from an account"
+            "addon_limit": "Spool uses at most 32 add-ons from an account",
+            "unexpected_error": "Spool could not read it"
         }
         return Object.prototype.hasOwnProperty.call(reasons, code) ? reasons[code] : "cannot be used here"
     }

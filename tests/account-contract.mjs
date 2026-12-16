@@ -577,6 +577,57 @@ function installedConfiguration() {
     });
 }
 
+// The account stores each manifest as stremio-core writes it, with null for every absent optional field: null
+// means absent. Torrentio RD declares its ID prefixes per resource ("idPrefixes": null) and serves IMDb IDs.
+function storedCollection() {
+    const f = fixture(), http = f.host.http;
+    const broken = copy(real.stored.streamingCatalogs);
+    broken.transportUrl = 'https://broken.example/manifest.json';
+    broken.manifest.name = 'Broken Catalogs';
+    broken.manifest.catalogs[1].extra = 'skip';
+    f.collection = [copy(real.stored.cinemeta), copy(real.stored.opensubtitlesV3), copy(real.stored.torrentioDebrid),
+        copy(real.stored.streamingCatalogs), broken];
+    const asked = [];
+    f.host.http = (url, request) => {
+        if (!url.startsWith('https://torrentio.strem.fun/realdebrid=fixture-key/stream/')) return http(url, request);
+        asked.push(url.slice('https://torrentio.strem.fun/realdebrid=fixture-key/stream/'.length));
+        return Promise.resolve(reply({ streams: [{ name: '[RD+] Torrentio\n4k', title: 'Legal.Test.Film.2160p.mkv',
+            url: 'https://torrentio.strem.fun/resolve/realdebrid/fixture-key/' + '0'.repeat(40) + '/null/0/Legal.Test.Film.2160p.mkv' }] }));
+    };
+    const source = createSource({}, f.host);
+    let configuration;
+    return source.signIn({ email: email, password: password }, f.host).then(result => {
+        equal([result.addons, result.skipped], [4, 1], 'stored manifests with null optional fields are used');
+        return source.finishSignIn({}, f.host);
+    }).then(() => {
+        configuration = f.events.find(event => event.type === 'configuration').payload;
+        equal(configuration.addons.map(addon => addon.manifest.name), ['Cinemeta', 'OpenSubtitles v3', 'Torrentio RD', 'Streaming Catalogs'],
+            'every stored add-on in account order');
+        equal(configuration.addons[2].manifest, { id: 'com.stremio.torrentio.addon', name: 'Torrentio RD', types: ['movie', 'series', 'anime', 'other'],
+            resources: [{ name: 'stream', types: ['movie', 'series', 'anime'], idPrefixes: ['tt', 'kitsu'] },
+                { name: 'meta', types: ['other'], idPrefixes: ['realdebrid'] }],
+            catalogs: [{ type: 'other', id: 'torrentio-realdebrid', name: 'RealDebrid', extraSupported: ['skip'] }] },
+        'Torrentio RD keeps its per-resource prefixes and debrid catalogue, and no null');
+        equal(configuration.addons[3].manifest.catalogs, [{ type: 'movie', id: 'nfx', name: 'Netflix' }, { type: 'series', id: 'nfx', name: 'Netflix' },
+            { type: 'movie', id: 'hbm', name: 'HBO Max' }], 'empty stored extra lists leave a catalogue without extras');
+        check(JSON.stringify(configuration.addons).indexOf('null') < 0, 'no null reaches the saved manifests');
+        equal(configuration.skipped, [{ name: 'Broken Catalogs', reason: 'invalid_manifest_catalogs', streams: false, field: 'catalogs[1].extra' }],
+            'a manifest Spool cannot read is skipped with the field that is wrong');
+        equal(f.logs.filter(entry => entry.message === 'Stremio add-on skipped').map(entry => entry.fields),
+            [{ addon: 'Broken Catalogs', code: 'invalid_manifest_catalogs', field: 'catalogs[1].extra' }], 'and logged by name, code and field');
+        const signed = createSource(configuration, f.host);
+        return flush().then(() => Promise.all([signed.streams({ itemId: film }, f.host),
+            signed.streams({ itemId: JSON.stringify(['series', 'tt002:1:1']) }, f.host)]));
+    }).then(results => {
+        equal(results.map(result => result.items.map(row => [row.title, row.addon, row.kind, row.disabled])),
+            [[['[RD+] Torrentio\n4k', 'Torrentio RD', 'HTTP', false]], [['[RD+] Torrentio\n4k', 'Torrentio RD', 'HTTP', false]]],
+        'Torrentio RD offers its debrid links as HTTP streams for IMDb films and episodes');
+        equal(asked, ['movie/tt001.json', 'series/tt002%3A1%3A1.json'], 'the stream resource is asked for IMDb IDs');
+        secretsAbsent(f, 'stored manifests keep secrets out of logs');
+        check(JSON.stringify(f.logs).indexOf('fixture-key') < 0, 'the debrid key is never logged');
+    });
+}
+
 // What the stream list says when nothing can play: no stream add-on, skipped or waiting ones, or nothing found.
 function streamFeedback() {
     const f = fixture(), http = f.host.http;
@@ -747,6 +798,7 @@ function libraryInParts() {
 
 export function runAccountContract() {
     return sequence([signIn, inspectionBounds, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
-        accountServer, manualUnchanged, realCollection, installedConfiguration, streamFeedback, playableItems, homeRowsAndLibrary, libraryInParts],
+        accountServer, manualUnchanged, realCollection, installedConfiguration, storedCollection, streamFeedback, playableItems,
+        homeRowsAndLibrary, libraryInParts],
         run => run());
 }
