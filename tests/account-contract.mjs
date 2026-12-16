@@ -615,9 +615,12 @@ function storedCollection() {
             'a manifest Spool cannot read is skipped with the field that is wrong');
         equal(f.logs.filter(entry => entry.message === 'Stremio add-on skipped').map(entry => entry.fields),
             [{ addon: 'Broken Catalogs', code: 'invalid_manifest_catalogs', field: 'catalogs[1].extra' }], 'and logged by name, code and field');
-        const signed = createSource(configuration, f.host);
-        return flush().then(() => Promise.all([signed.streams({ itemId: film }, f.host),
-            signed.streams({ itemId: JSON.stringify(['series', 'tt002:1:1']) }, f.host)]));
+        const written = f.events.length, signed = createSource(configuration, f.host);
+        return flush().then(() => {
+            equal(f.events.length, written, 'the saved skip, with its field, matches a fresh read: refreshing writes nothing');
+            return Promise.all([signed.streams({ itemId: film }, f.host),
+                signed.streams({ itemId: JSON.stringify(['series', 'tt002:1:1']) }, f.host)]);
+        });
     }).then(results => {
         equal(results.map(result => result.items.map(row => [row.title, row.addon, row.kind, row.disabled])),
             [[['[RD+] Torrentio\n4k', 'Torrentio RD', 'HTTP', false]], [['[RD+] Torrentio\n4k', 'Torrentio RD', 'HTTP', false]]],

@@ -96,19 +96,23 @@ function urlsAndManifests() {
         // stremio-core writes every absent optional field as null, and reads null there as absent. A resource object
         // names its own types (none means none) and its own ID prefixes (none means every ID), as in its matcher.
         body = { id: 'nulls', version: '1.0.0', name: 'Nulls', contactEmail: null, description: null, logo: null, background: null,
-            types: ['movie'], idPrefixes: null, behaviorHints: null, addonCatalogs: [], resources: ['meta',
+            types: ['movie'], idPrefixes: ['tt'], behaviorHints: null, addonCatalogs: [], resources: [{ name: 'meta', types: null },
                 { name: 'stream', types: ['movie'], idPrefixes: null }, { name: 'subtitles', types: null, idPrefixes: ['tt'] }],
             catalogs: [{ id: 'top', type: 'movie', name: null, extra: [{ name: 'skip', isRequired: null, options: null, optionsLimit: null }] },
                 { id: 'short', type: 'movie', name: null, extra: null, extraRequired: null, extraSupported: ['search'] }] };
         return source.configure(setup, host);
     }).then(result => {
-        equal(result.configuration.addons[0].manifest, { id: 'nulls', name: 'Nulls', types: ['movie'], resources: ['meta',
+        equal(result.configuration.addons[0].manifest, { id: 'nulls', name: 'Nulls', types: ['movie'], resources: [{ name: 'meta' },
             { name: 'stream', types: ['movie'] }, { name: 'subtitles', idPrefixes: ['tt'] }], catalogs: [
-            { type: 'movie', id: 'top', extraSupported: ['skip'] }, { type: 'movie', id: 'short', extraSupported: ['search'] }] },
-        'null optional fields read as absent and are not kept');
+            { type: 'movie', id: 'top', extraSupported: ['skip'] }, { type: 'movie', id: 'short', extraSupported: ['search'] }],
+            idPrefixes: ['tt'] }, 'null optional fields read as absent and are not kept');
         return rejects(() => source.streams({ itemId: film }, host), 'invalid_streams');
     }).then(() => {
-        equal(requests.pop().url, addon + '/' + secret + '/stream/movie/film.json', 'a stream resource without ID prefixes serves every ID');
+        equal(requests.pop().url, addon + '/' + secret + '/stream/movie/film.json',
+            'a stream resource without ID prefixes serves every ID, whatever the manifest\'s prefixes');
+        return rejects(() => source.details({ itemId: film }, host), 'metadata_unavailable');
+    }).then(() => {
+        equal(requests.filter(entry => entry.url.indexOf('/meta/') >= 0), [], 'a meta resource without types serves none');
     });
 }
 
