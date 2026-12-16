@@ -168,26 +168,73 @@ function extras(catalog) {
     return Array.from(new Set((strings(catalog.extraSupported) ? catalog.extraSupported : []).concat(required)))
         .map(name => ({ name: name, isRequired: required.includes(name) }));
 }
+// stremio-core serializes a manifest with every absent optional field as null (contactEmail, description, logo,
+// background, idPrefixes, a resource's types and idPrefixes, a catalogue's name), and a Stremio account stores
+// each add-on's manifest that way. Null means absent here, as in stremio-core's parser (behaviorHints, extra and
+// an extra's options read null as absent there too), so nothing past this point sees a null field.
+function absent(value) {
+    if (!object(value)) return value;
+    const result = {};
+    Object.keys(value).forEach(name => {
+        if (value[name] !== null && name !== '__proto__') result[name] = value[name];
+    });
+    return result;
+}
+function normalizeManifest(manifest) {
+    const result = absent(manifest);
+    if (!object(result)) return result;
+    if (object(result.behaviorHints)) result.behaviorHints = absent(result.behaviorHints);
+    if (Array.isArray(result.resources)) result.resources = result.resources.map(absent);
+    if (Array.isArray(result.catalogs)) result.catalogs = result.catalogs.map(catalog => {
+        const entry = absent(catalog);
+        if (object(entry) && Array.isArray(entry.extra)) entry.extra = entry.extra.map(absent);
+        return entry;
+    });
+    return result;
+}
+// A manifest Spool cannot read fails with a code naming its part, and the field, for the log.
+function invalid(code, field) {
+    const error = new Error(code);
+    error.field = field;
+    throw error;
+}
 // Strict where stremio-core's parser is (a malformed resource or catalogue fails the manifest), lenient
 // where it is not: any number of catalogues, and a repeated catalogue ID keeps its first entry.
-function validateManifest(manifest, installed) {
-    if (!object(manifest) || !words(manifest.id) || !words(manifest.name) || !Array.isArray(manifest.resources)
-        || !strings(manifest.types) || manifest.catalogs !== undefined && !Array.isArray(manifest.catalogs)
-        || manifest.idPrefixes !== undefined && !strings(manifest.idPrefixes)
-        || manifest.behaviorHints !== undefined && manifest.behaviorHints !== null && !object(manifest.behaviorHints)) fail('invalid_manifest');
-    if (manifest.resources.some(entry => !words(entry) && (!object(entry) || !words(entry.name)
-        || entry.types !== undefined && !strings(entry.types)
-        || entry.idPrefixes !== undefined && !strings(entry.idPrefixes)))) fail('invalid_manifest');
+function validateManifest(value, installed) {
+    const manifest = normalizeManifest(value);
+    if (!object(manifest)) fail('invalid_manifest');
+    if (!words(manifest.id)) invalid('invalid_manifest_id', 'id');
+    if (!words(manifest.name)) invalid('invalid_manifest_name', 'name');
+    if (!strings(manifest.types)) invalid('invalid_manifest_types', 'types');
+    if (!Array.isArray(manifest.resources)) invalid('invalid_manifest_resources', 'resources');
+    if (manifest.idPrefixes !== undefined && !strings(manifest.idPrefixes)) invalid('invalid_manifest_id_prefixes', 'idPrefixes');
+    if (manifest.behaviorHints !== undefined && !object(manifest.behaviorHints)) invalid('invalid_manifest_behavior_hints', 'behaviorHints');
+    if (manifest.catalogs !== undefined && !Array.isArray(manifest.catalogs)) invalid('invalid_manifest_catalogs', 'catalogs');
+    manifest.resources.forEach((entry, index) => {
+        const field = 'resources[' + index + ']';
+        if (words(entry)) return;
+        if (!object(entry) || !words(entry.name)) invalid('invalid_manifest_resources', field);
+        ['types', 'idPrefixes'].forEach(name => {
+            if (entry[name] !== undefined && !strings(entry[name])) invalid('invalid_manifest_resources', field + '.' + name);
+        });
+    });
     // Stremio refuses to install such an add-on but uses one an account already has, as its stored manifest says.
     if (!installed && manifest.behaviorHints && manifest.behaviorHints.configurationRequired) fail('addon_configuration_required');
     const seen = new Set();
-    const catalogs = (manifest.catalogs || []).filter(catalog => {
-        if (!object(catalog) || !identifier(catalog.type) || !identifier(catalog.id)
-            || catalog.extra !== undefined && !Array.isArray(catalog.extra)
-            || catalog.extraSupported !== undefined && !strings(catalog.extraSupported)
-            || catalog.extraRequired !== undefined && !strings(catalog.extraRequired)
-            || extras(catalog).some(extra => !object(extra) || !words(extra.name)
-                || extra.isRequired !== undefined && typeof extra.isRequired !== 'boolean')) fail('invalid_manifest');
+    const catalogs = (manifest.catalogs || []).filter((catalog, index) => {
+        const field = 'catalogs[' + index + ']';
+        if (!object(catalog)) invalid('invalid_manifest_catalogs', field);
+        ['type', 'id'].forEach(name => {
+            if (!identifier(catalog[name])) invalid('invalid_manifest_catalogs', field + '.' + name);
+        });
+        if (catalog.extra !== undefined && !Array.isArray(catalog.extra)) invalid('invalid_manifest_catalogs', field + '.extra');
+        ['extraSupported', 'extraRequired'].forEach(name => {
+            if (catalog[name] !== undefined && !strings(catalog[name])) invalid('invalid_manifest_catalogs', field + '.' + name);
+        });
+        extras(catalog).forEach((extra, position) => {
+            if (!object(extra) || !words(extra.name) || extra.isRequired !== undefined && typeof extra.isRequired !== 'boolean')
+                invalid('invalid_manifest_catalogs', field + (Array.isArray(catalog.extra) ? '.extra[' + position + ']' : '.extraSupported'));
+        });
         const id = key([catalog.type, catalog.id]);
         if (seen.has(id)) return false;
         seen.add(id);
@@ -385,8 +432,13 @@ function apiCall(host, method, body) {
     });
 }
 // Why an account add-on is not used, as a code the settings screen explains. Never its URL: it can hold keys.
+// A manifest that fails validation names its part; any other failure is unexpected_error, never a manifest fault.
 const skipReasons = ['local_files', 'legacy_addon', 'addon_configuration_required', 'https_required', 'invalid_url',
-    'unsupported_addon_resources', 'invalid_manifest', 'duplicate_addon', 'addon_limit'];
+    'unsupported_addon_resources', 'invalid_manifest', 'invalid_manifest_id', 'invalid_manifest_name', 'invalid_manifest_types',
+    'invalid_manifest_resources', 'invalid_manifest_id_prefixes', 'invalid_manifest_catalogs', 'invalid_manifest_behavior_hints',
+    'duplicate_addon', 'addon_limit', 'unexpected_error'];
+// The manifest field a skip names: a fixed name and positions, never anything the add-on wrote.
+const skipField = /^[A-Za-z]{1,16}(?:\[\d{1,4}\](?:\.[A-Za-z]{1,16})?){0,2}$/;
 const skippedLimit = 32;
 function addonName(manifest) {
     const name = object(manifest) && words(manifest.name) ? manifest.name.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() : '';
@@ -396,13 +448,20 @@ function resourceNames(manifest) {
     return object(manifest) && Array.isArray(manifest.resources)
         ? manifest.resources.map(entry => object(entry) ? entry.name : entry).filter(words) : [];
 }
-function skippedEntry(manifest, reason) {
-    return { name: addonName(manifest), reason: skipReasons.includes(reason) ? reason : 'invalid_manifest',
-        streams: resourceNames(manifest).includes('stream') };
+function skippedEntry(manifest, failure) {
+    const code = typeof failure === 'string' ? failure : failure && failure.message;
+    const known = skipReasons.includes(code);
+    const entry = { name: addonName(manifest), reason: known ? code : 'unexpected_error', streams: resourceNames(manifest).includes('stream') };
+    if (known && object(failure) && typeof failure.field === 'string' && skipField.test(failure.field)) entry.field = failure.field;
+    return entry;
 }
 function skippedList(values) {
     return Array.isArray(values) ? values.filter(entry => object(entry) && words(entry.name) && skipReasons.includes(entry.reason))
-        .slice(0, skippedLimit).map(entry => ({ name: entry.name.slice(0, 64), reason: entry.reason, streams: entry.streams === true })) : [];
+        .slice(0, skippedLimit).map(entry => {
+            const kept = { name: entry.name.slice(0, 64), reason: entry.reason, streams: entry.streams === true };
+            if (typeof entry.field === 'string' && skipField.test(entry.field)) kept.field = entry.field;
+            return kept;
+        }) : [];
 }
 function transportUrl(value) {
     if (typeof value === 'string' && /^https?:\/\/[^?#]*\/stremio\/v1\/?(?:[?#].*)?$/i.test(value.trim())) fail('legacy_addon');
@@ -426,7 +485,7 @@ function collectionAddons(result) {
             usable.push({ url: url, manifest: compactManifest(validateManifest(manifest, true)) });
             seen.add(url);
         } catch (error) {
-            skipped.push(skippedEntry(manifest, error.message));
+            skipped.push(skippedEntry(manifest, error));
         }
     });
     const addons = [], catalogs = [];
@@ -457,7 +516,8 @@ function collectionAddons(result) {
     return { addons: addons, skipped: skipped.slice(0, skippedLimit), droppedCatalogs: dropped };
 }
 function logSkipped(host, found) {
-    found.skipped.forEach(entry => log(host, 'info', 'Stremio add-on skipped', { addon: entry.name, code: entry.reason }));
+    found.skipped.forEach(entry => log(host, 'info', 'Stremio add-on skipped', entry.field
+        ? { addon: entry.name, code: entry.reason, field: entry.field } : { addon: entry.name, code: entry.reason }));
     if (found.droppedCatalogs) log(host, 'info', 'Stremio catalogues over the limit left out', { count: found.droppedCatalogs });
 }
 // Home rows show library titles verbatim, so each names its type unless the catalogue already does: "Popular movies".

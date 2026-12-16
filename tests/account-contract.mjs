@@ -577,6 +577,119 @@ function installedConfiguration() {
     });
 }
 
+// The account stores each manifest as stremio-core writes it, with null for every absent optional field: null
+// means absent. Torrentio RD declares its ID prefixes per resource ("idPrefixes": null) and serves IMDb IDs.
+function storedCollection() {
+    const f = fixture(), http = f.host.http;
+    const broken = copy(real.stored.streamingCatalogs);
+    broken.transportUrl = 'https://broken.example/manifest.json';
+    broken.manifest.name = 'Broken Catalogs';
+    broken.manifest.catalogs[1].extra = 'skip';
+    f.collection = [copy(real.stored.cinemeta), copy(real.stored.opensubtitlesV3), copy(real.stored.torrentioDebrid),
+        copy(real.stored.streamingCatalogs), broken];
+    const asked = [];
+    f.host.http = (url, request) => {
+        if (!url.startsWith('https://torrentio.strem.fun/realdebrid=fixture-key/stream/')) return http(url, request);
+        asked.push(url.slice('https://torrentio.strem.fun/realdebrid=fixture-key/stream/'.length));
+        return Promise.resolve(reply({ streams: [{ name: '[RD+] Torrentio\n4k', title: 'Legal.Test.Film.2160p.mkv',
+            url: 'https://torrentio.strem.fun/resolve/realdebrid/fixture-key/' + '0'.repeat(40) + '/null/0/Legal.Test.Film.2160p.mkv' }] }));
+    };
+    const source = createSource({}, f.host);
+    let configuration;
+    return source.signIn({ email: email, password: password }, f.host).then(result => {
+        equal([result.addons, result.skipped], [4, 1], 'stored manifests with null optional fields are used');
+        return source.finishSignIn({}, f.host);
+    }).then(() => {
+        configuration = f.events.find(event => event.type === 'configuration').payload;
+        equal(configuration.addons.map(addon => addon.manifest.name), ['Cinemeta', 'OpenSubtitles v3', 'Torrentio RD', 'Streaming Catalogs'],
+            'every stored add-on in account order');
+        equal(configuration.addons[2].manifest, { id: 'com.stremio.torrentio.addon', name: 'Torrentio RD', types: ['movie', 'series', 'anime', 'other'],
+            resources: [{ name: 'stream', types: ['movie', 'series', 'anime'], idPrefixes: ['tt', 'kitsu'] },
+                { name: 'meta', types: ['other'], idPrefixes: ['realdebrid'] }],
+            catalogs: [{ type: 'other', id: 'torrentio-realdebrid', name: 'RealDebrid', extraSupported: ['skip'] }] },
+        'Torrentio RD keeps its per-resource prefixes and debrid catalogue, and no null');
+        equal(configuration.addons[3].manifest.catalogs, [{ type: 'movie', id: 'nfx', name: 'Netflix' }, { type: 'series', id: 'nfx', name: 'Netflix' },
+            { type: 'movie', id: 'hbm', name: 'HBO Max' }], 'empty stored extra lists leave a catalogue without extras');
+        check(JSON.stringify(configuration.addons).indexOf('null') < 0, 'no null reaches the saved manifests');
+        equal(configuration.skipped, [{ name: 'Broken Catalogs', reason: 'invalid_manifest_catalogs', streams: false, field: 'catalogs[1].extra' }],
+            'a manifest Spool cannot read is skipped with the field that is wrong');
+        equal(f.logs.filter(entry => entry.message === 'Stremio add-on skipped').map(entry => entry.fields),
+            [{ addon: 'Broken Catalogs', code: 'invalid_manifest_catalogs', field: 'catalogs[1].extra' }], 'and logged by name, code and field');
+        const written = f.events.length, signed = createSource(configuration, f.host);
+        return flush().then(() => {
+            equal(f.events.length, written, 'the saved skip, with its field, matches a fresh read: refreshing writes nothing');
+            return Promise.all([signed.streams({ itemId: film }, f.host),
+                signed.streams({ itemId: JSON.stringify(['series', 'tt002:1:1']) }, f.host)]);
+        });
+    }).then(results => {
+        equal(results.map(result => result.items.map(row => [row.title, row.addon, row.kind, row.disabled])),
+            [[['[RD+] Torrentio\n4k', 'Torrentio RD', 'HTTP', false]], [['[RD+] Torrentio\n4k', 'Torrentio RD', 'HTTP', false]]],
+        'Torrentio RD offers its debrid links as HTTP streams for IMDb films and episodes');
+        equal(asked, ['movie/tt001.json', 'series/tt002%3A1%3A1.json'], 'the stream resource is asked for IMDb IDs');
+        secretsAbsent(f, 'stored manifests keep secrets out of logs');
+        check(JSON.stringify(f.logs).indexOf('fixture-key') < 0, 'the debrid key is never logged');
+    });
+}
+
+// Torrentio RD lists Real-Debrid links as URLs on its own host that carry the debrid key and redirect to a
+// Real-Debrid download host. Each host asks for consent by origin; the keyed address is never logged or shown.
+function debridStreams() {
+    const f = fixture(), http = f.host.http;
+    const torrentio = 'https://torrentio.strem.fun', download = 'https://41.download.real-debrid.com';
+    const resolver = torrentio + '/resolve/realdebrid/fixture-key/' + '0123456789abcdef'.repeat(2) + '01234567/null/0/Legal.Test.Film.2160p.mkv';
+    const final = download + '/d/FIXTURE0LINK/Legal.Test.Film.2160p.mkv';
+    const heads = [];
+    f.host.http = (url, request) => {
+        if (url === torrentio + '/realdebrid=fixture-key/stream/movie/tt001.json') return Promise.resolve(reply({ streams: [
+            { name: '[RD+] Torrentio\n4k', title: 'Legal.Test.Film.2160p.mkv\n💾 6.91 GB ⚙️ Fixture', url: resolver,
+                behaviorHints: { bingeGroup: 'torrentio|4k', filename: 'Legal.Test.Film.2160p.mkv' } }] }));
+        if (request && request.method === 'HEAD') {
+            heads.push(/^https:\/\/[^/]+/.exec(url)[0]);
+            if (url === resolver) return Promise.resolve({ status: 302, body: '', location: final });
+            if (url === final) return Promise.resolve({ status: 200, body: '', headers: { 'content-type': 'video/x-matroska',
+                'content-length': '7419789312' } });
+        }
+        return http(url, request);
+    };
+    f.collection = [copy(real.stored.cinemeta), copy(real.stored.torrentioDebrid)];
+    const source = createSource(Object.assign(copy(signedIn), { addons: [], skipped: [], approvedOrigins: ['https://v3-cinemeta.strem.io', torrentio] }),
+        f.host);
+    const shown = [];
+    let id;
+    return flush().then(() => source.refreshAccount({}, f.host)).then(() => source.streams({ itemId: film }, f.host)).then(result => {
+        shown.push(result);
+        equal(result.items.map(row => [row.title, row.detail, row.addon, row.kind, row.disabled, row.reason]), [['[RD+] Torrentio\n4k',
+            'Legal.Test.Film.2160p.mkv\n💾 6.91 GB ⚙️ Fixture', 'Torrentio RD', 'HTTP', false, '']], 'the debrid link is an HTTP stream');
+        id = result.items[0].id;
+        return source.prepare({ itemId: film, stream: id }, f.host);
+    }).then(result => {
+        shown.push(result);
+        equal(result, { origin: torrentio, approved: false, container: 'mkv' }, 'the resolver host is a media host still to approve');
+        return source.resolve({ itemId: film, stream: id }, f.host);
+    }).then(result => {
+        shown.push(result);
+        equal([result.pick.kind, result.pick.origin], ['consent', torrentio], 'consent names the resolver host first');
+        equal(heads, [], 'nothing is contacted before consent');
+        source.approveOrigin({ origin: torrentio });
+        return source.resolve({ itemId: film, stream: id }, f.host);
+    }).then(result => {
+        shown.push(result);
+        equal([result.pick.kind, result.pick.origin], ['consent', download], 'then the Real-Debrid download host it redirects to');
+        equal(heads, [torrentio], 'the download host is not contacted before its consent');
+        source.approveOrigin({ origin: download });
+        return source.resolve({ itemId: film, stream: id }, f.host);
+    }).then(result => {
+        equal([result.url, result.container, result.delivery], [final, 'mkv', { sizeBytes: 7419789312 }],
+            'playback gets the final download address, never the keyed resolver');
+        return source.download({ itemId: film, stream: id, mode: 'original' }, f.host);
+    }).then(result => {
+        equal([result.url, result.size], [final, 7419789312], 'and so does a download');
+        shown.push(source.configuration());
+        const visible = JSON.stringify(shown) + JSON.stringify(f.logs);
+        ['fixture-key', '/resolve/'].forEach(secret => check(visible.indexOf(secret) < 0, 'the keyed resolver address is never logged or shown'));
+    });
+}
+
 // What the stream list says when nothing can play: no stream add-on, skipped or waiting ones, or nothing found.
 function streamFeedback() {
     const f = fixture(), http = f.host.http;
@@ -747,6 +860,7 @@ function libraryInParts() {
 
 export function runAccountContract() {
     return sequence([signIn, inspectionBounds, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
-        accountServer, manualUnchanged, realCollection, installedConfiguration, streamFeedback, playableItems, homeRowsAndLibrary, libraryInParts],
+        accountServer, manualUnchanged, realCollection, installedConfiguration, storedCollection, debridStreams, streamFeedback, playableItems,
+        homeRowsAndLibrary, libraryInParts],
         run => run());
 }
