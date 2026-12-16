@@ -809,11 +809,13 @@ export function createSource(configuration, sourceHost) {
             });
         }, refresh);
     }
-    // Stream add-ons of the account that Spool skipped or that wait for a connection grant.
+    // Stream add-ons of the account that Spool skipped or that wait for a connection grant. Local Files is
+    // in every account and never usable here, so it would only hide that no stream add-on is installed.
     function streamNotices(snapshot, type, id) {
         return snapshot.pendingAddons.filter(addon => supports(addon, 'stream', type, id))
             .map(addon => ({ name: addon.manifest.name, reason: 'addon_permission_required' }))
-            .concat(snapshot.skipped.filter(entry => entry.streams).map(entry => ({ name: entry.name, reason: entry.reason })));
+            .concat(snapshot.skipped.filter(entry => entry.streams && entry.reason !== 'local_files')
+                .map(entry => ({ name: entry.name, reason: entry.reason })));
     }
     function chosen(args, host) {
         return streamList(args, host).then(rows => {

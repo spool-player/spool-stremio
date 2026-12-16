@@ -590,13 +590,15 @@ function streamFeedback() {
     return account([copy(real.cinemeta), copy(real.opensubtitlesV3)], ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io'])
         .then(source => rejects(() => source.streams({ itemId: film }, f.host), 'no_stream_addons'))
         .then(() => account(defaults, ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']))
+        .then(source => rejects(() => source.streams({ itemId: film }, f.host), 'no_stream_addons'))
+        .then(() => account(defaults.concat(copy(real.torrentio)), ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']))
         .then(source => source.streams({ itemId: film }, f.host)).then(result => {
-            equal(rows(result), [['Local Files (without catalog support)', 'Add-on', true, 'local_files']],
-                'a default account lists its skipped stream add-on and why');
-            return account(defaults.concat(copy(real.torrentio)), ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']);
+            equal(rows(result), [['Torrentio', 'Add-on', true, 'addon_permission_required']], 'a stream add-on awaiting permission says so');
+            const plain = copy(real.watchhub);
+            plain.transportUrl = 'http://watchhub.example/manifest.json';
+            return account(defaults.concat(plain), ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']);
         }).then(source => source.streams({ itemId: film }, f.host)).then(result => {
-            equal(rows(result), [['Torrentio', 'Add-on', true, 'addon_permission_required'],
-                ['Local Files (without catalog support)', 'Add-on', true, 'local_files']], 'a stream add-on awaiting permission says so');
+            equal(rows(result), [['WatchHub', 'Add-on', true, 'https_required']], 'a skipped stream add-on is listed with why, Local Files is not');
             return account([copy(real.cinemeta), copy(real.torrentio)], ['https://v3-cinemeta.strem.io', 'https://torrentio.strem.fun']);
         }).then(source => {
             found = [];
