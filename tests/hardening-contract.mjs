@@ -194,7 +194,7 @@ function catalogAndEpisodes() {
     let catalog = 'mixed', metadata = 'fallback';
     const { source, host, requests } = fixture(url => {
         if (url.includes('/catalog/')) {
-            const offset = Number(/skip=(\d+)/.exec(url)[1]);
+            const skip = /skip=(\d+)/.exec(url), offset = skip ? Number(skip[1]) : 0;
             if (catalog === 'malformed') return reply({ metas: {} });
             if (catalog === 'null') return reply({ metas: null });
             return reply({ metas: catalog === 'repeat' ? entries : entries.slice(offset) });
@@ -218,7 +218,7 @@ function catalogAndEpisodes() {
         return source.browse({ parentId: parent, limit: 1, cursor: page.cursor }, host);
     }).then(page => {
         equal([page.exhausted, page.cursor], [true, null], 'empty skip page closes catalog');
-        equal(requests.map(entry => /skip=(\d+)/.exec(entry.url)[1]), ['0', '2', '4'], 'skip wire offsets');
+        equal(requests.map(entry => (/skip=(\d+)/.exec(entry.url) || ['', 'none'])[1]), ['none', '2', '4'], 'skip wire offsets');
         const start = requests.length;
         return sequence([[true, null], [5, '[0,null]'], [5, '[2,0]']], pair => rejects(
             () => source.browse({ parentId: parent, limit: pair[0], cursor: pair[1] }, host), 'invalid_pagination'
@@ -228,7 +228,7 @@ function catalogAndEpisodes() {
         return source.search({ query: '合法/🎬', limit: 1 }, host).then(page => source.search({ query: '合法/🎬', cursor: page.cursor }, host));
     }).then(page => {
         equal([page.exhausted, page.items.length], [true, 0], 'ignored skip cannot loop');
-        equal(requests[3].url.includes('search=' + encodeURIComponent('合法/🎬') + '&skip=0'), true, 'search extra escaping');
+        equal(requests[3].url.endsWith('/search=' + encodeURIComponent('合法/🎬') + '.json'), true, 'search extra escaping');
         catalog = 'malformed';
         return rejects(() => source.browse({}, host), 'invalid_catalog');
     }).then(() => {

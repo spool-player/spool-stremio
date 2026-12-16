@@ -74,11 +74,13 @@ Up/Down edit within multiline text; at the first/last displayed line they leave 
 Back exits multiline editing before closing the provider screen.
 
 Browse libraries supplied by callable catalogues; search uses catalogues advertising the
-`search` extra. Declared optional or required `skip` starts at zero and advances by consumed
-backend rows until the backend sends an empty or repeated page, even when backend and host page
-sizes differ or individual records are malformed. IDs stay opaque,
-and series metadata supplies seasons and episode IDs. Required-extra catalogues that cannot be
-called without configuration are not advertised. A stream-only add-on supplies nothing to browse;
+`search` extra. Requests follow Stremio's paths: no extras means no extra segment, and a first
+page sends `skip` only when the catalogue requires it, so add-ons published as static files (for
+example on GitHub Pages) list. Later pages advance `skip` by consumed backend rows until the backend
+sends an empty or repeated page, even when backend and host page sizes differ or individual records
+are malformed. A catalogue that cannot be read fails with its code, never as an empty library.
+IDs stay opaque, and series metadata supplies seasons and episode IDs. Required-extra catalogues
+that cannot be called without configuration are not advertised. A stream-only add-on supplies nothing to browse;
 add a catalogue add-on.
 
 Playing opens the provider-owned stream picker. Unsupported external-player/browser/YouTube

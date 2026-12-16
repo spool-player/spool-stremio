@@ -2,6 +2,7 @@
 import { createSource } from '../logic/provider.mjs';
 import { runHardeningContract } from './hardening-contract.mjs';
 import { runAccountContract } from './account-contract.mjs';
+import { runCatalogueContract } from './catalogue-contract.mjs';
 function check(value, message) { if (!value) throw new Error('contract: ' + message); }
 function rejection(operation, code) {
     return Promise.resolve().then(operation).then(() => { throw new Error('contract: expected ' + code); }, error => {
@@ -43,7 +44,8 @@ function catalogPaginationContract() {
                 let rows;
                 if (url.indexOf('/paged') >= 0) {
                     const match = /skip=(\d+)/.exec(url);
-                    check(!scenario.skip || !!match, 'declared skip is sent even at zero');
+                    check(offsets.length ? !scenario.skip || !!match : !!match === !!(scenario.skip && scenario.skip.isRequired),
+                        'a first page sends skip only when it is required, later pages always');
                     const offset = match ? Number(match[1]) : 0;
                     offsets.push(offset);
                     rows = metas.slice(offset, offset + scenario.backendLimit);
@@ -267,5 +269,5 @@ export function run() {
                 'partial response content length is not the complete representation size');
             check(JSON.stringify(logs).indexOf('private') < 0 && JSON.stringify(logs).indexOf(hash) < 0, 'operational logging excludes secrets and hashes');
         }).then(() => catalogPaginationContract()).then(() => runHardeningContract())
-        .then(() => runAccountContract());
+        .then(() => runAccountContract()).then(() => runCatalogueContract());
 }

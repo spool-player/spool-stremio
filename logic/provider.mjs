@@ -327,8 +327,10 @@ function errorCode(error) {
 function firstCatalog(manifest) {
     return (manifest.catalogs || []).find(entry => !extras(entry).some(extra => extra.isRequired && extra.name !== 'skip'));
 }
+// The probe asks for the page browsing asks for first: a static host serves only the pages it publishes.
 function catalogProbe(addon, catalog) {
-    return endpoint(addon, 'catalog', catalog.type, catalog.id, extras(catalog).some(extra => extra.name === 'skip') ? 'skip=0' : '');
+    return endpoint(addon, 'catalog', catalog.type, catalog.id, extras(catalog).some(extra => extra.name === 'skip' && extra.isRequired)
+        ? 'skip=0' : '');
 }
 // Follows redirects within allowed origins and names the first destination outside them, uncontacted.
 function companion(host, url, allowed, depth) {
@@ -633,7 +635,8 @@ export function createSource(configuration, sourceHost) {
             const fields = extras(catalog);
             const required = fields.filter(extra => extra.isRequired && extra.name !== 'skip');
             if (search ? fields.some(extra => extra.name === 'search') && required.every(extra => extra.name === 'search') : !required.length)
-                rows.push({ addon: addon, catalog: catalog, skip: fields.some(extra => extra.name === 'skip') });
+                rows.push({ addon: addon, catalog: catalog, skip: fields.some(extra => extra.name === 'skip'),
+                    skipRequired: fields.some(extra => extra.name === 'skip' && extra.isRequired) });
         }));
         return rows;
     }
@@ -676,7 +679,9 @@ export function createSource(configuration, sourceHost) {
             if (typeof args.query !== 'string') fail('invalid_search');
             try { extra.push('search=' + encodeURIComponent(args.query)); } catch (_) { fail('invalid_search'); }
         }
-        if (row.skip) extra.push('skip=' + offset);
+        // As in stremio-core, a first page carries no skip unless the catalogue requires one: a static host publishes
+        // ia-classics.json and ia-classics/skip=100.json, never ia-classics/skip=0.json.
+        if (row.skip && (offset || row.skipRequired)) extra.push('skip=' + offset);
         const extraText = extra.join('&');
         function load(network, state) {
             return addonJson(network, row.addon, 'catalog', row.catalog.type, row.catalog.id, extraText, state).then(response => {

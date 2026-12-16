@@ -137,8 +137,8 @@ function fixture() {
             }
             if (request && request.method === 'HEAD') return Promise.resolve({ status: 200, body: '', headers: {
                 'content-type': 'video/mp4', 'content-length': '1234' } });
-            if (url === cinemeta + '/catalog/movie/top/skip=0.json')
-                return Promise.resolve({ status: 307, body: '', location: companion + '/top/catalog/movie/top/skip=0.json' });
+            if (url === cinemeta + '/catalog/movie/top.json')
+                return Promise.resolve({ status: 307, body: '', location: companion + '/top/catalog/movie/top.json' });
             if (url.startsWith(companion)) return Promise.resolve(reply({ metas: f.catalogMetas }));
             if (url === server + '/settings') return Promise.resolve(reply({ values: { serverVersion: '4.20.8' } }));
             if (url.startsWith(cinemeta + '/catalog/series/')) return Promise.resolve(reply({ metas: [metas.tt002] }));
@@ -696,6 +696,10 @@ function homeRowsAndLibrary() {
     }).then(() => {
         equal(f.logs.filter(entry => entry.message === 'Stremio operation failed').map(entry => entry.fields).pop(),
             { operation: 'latest', code: 'http_500', addon: 'Keyed' }, 'a failing Home row names its operation, add-on and code');
+        failing = false;
+        return source.latest({ parentId: row, limit: 20 }, f.host);
+    }).then(result => {
+        equal(result.items.map(entry => entry.title), ['Keyed Film'], 'a failed Home row is not kept: the next load asks again');
     });
 }
 

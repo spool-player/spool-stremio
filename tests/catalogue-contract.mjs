@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: 0BSD
+// Catalogue requests for add-ons set up by URL, against a static file host and add-ons shaped as
+// they are published. Nothing live is contacted.
+import { createSource } from '../logic/provider.mjs';
+import * as real from './addon-manifests.mjs';
+
+const pages = 'https://lu70707.github.io', site = pages + '/stremio-classics';
+const film = JSON.stringify(['movie', 'iaf-first']);
+
+function equal(actual, expected, message) {
+    if (JSON.stringify(actual) !== JSON.stringify(expected))
+        throw new Error('catalogue contract: ' + message + ': ' + JSON.stringify(actual));
+}
+function check(value, message) { if (!value) throw new Error('catalogue contract: ' + message); }
+function rejects(operation, code) {
+    return Promise.resolve().then(operation).then(() => { throw new Error('catalogue contract: expected ' + code); },
+        error => equal(error.message, code, 'error code ' + code));
+}
+function sequence(values, run) { return values.reduce((result, value) => result.then(() => run(value)), Promise.resolve()); }
+function copy(value) { return JSON.parse(JSON.stringify(value)); }
+function reply(data) { return { status: 200, body: JSON.stringify(data) }; }
+
+// GitHub Pages serves the files an add-on publishes and nothing else: no path is computed on request.
+function staticHost() {
+    const meta = { id: 'iaf-first', type: 'movie', name: 'First Classic', releaseInfo: '1938' };
+    const f = { requests: [], logs: [], files: {
+        '/stremio-classics/manifest.json': real.classics.manifest,
+        '/stremio-classics/catalog/movie/ia-classics.json': { metas: [meta, { id: 'iaf-second', type: 'movie', name: 'Second Classic' }] },
+        '/stremio-classics/catalog/movie/ia-classics/skip=2.json': { metas: [{ id: 'iaf-third', type: 'movie', name: 'Third Classic' }] },
+        '/stremio-classics/catalog/movie/ia-classics/skip=3.json': { metas: [] },
+        '/stremio-classics/meta/movie/iaf-first.json': { meta: meta },
+        '/stremio-classics/stream/movie/iaf-first.json': { streams: [{ name: 'Archive', url: pages + '/media/first.mp4' }] },
+        '/stremio-classics/subtitles/movie/iaf-first.json': { subtitles: [{ id: 'en', lang: 'en', url: pages + '/media/first.en.vtt' }] }
+    } };
+    f.host = {
+        capabilities: { originGrants: true, httpMetadata: true, search: true, downloads: true },
+        emit: () => undefined,
+        log: (level, message, fields) => f.logs.push({ level: level, message: message, fields: fields }),
+        http: (url, request) => {
+            f.requests.push(url);
+            if (request && request.method === 'HEAD') return Promise.resolve({ status: 200, body: '', headers: {
+                'content-type': 'video/mp4', 'content-length': '1234' } });
+            const file = url.startsWith(pages) && f.files[url.slice(pages.length)];
+            return Promise.resolve(file ? reply(file) : { status: 404, body: '<html>Not Found</html>' });
+        }
+    };
+    return f;
+}
+function paths(f, part) { return f.requests.filter(url => url.indexOf(part) >= 0).map(url => url.slice(site.length)); }
+// The published add-on with a subtitles resource added, so every resource request meets the static host.
+function classicsAddon() {
+    const manifest = copy(real.classics.manifest);
+    manifest.resources = manifest.resources.concat('subtitles');
+    return { url: real.classics.transportUrl, manifest: manifest };
+}
+
+// Stremio leaves extras out of a path that has none, skip included on a catalogue's first page, so a static host
+// that publishes ia-classics.json and ia-classics/skip=100.json serves every request. A page it does not have is
+// an error Spool can retry, never an empty library.
+function staticHostCatalogue() {
+    const f = staticHost();
+    let source = createSource({}, f.host), parent;
+    return source.inspectConnections({ addons: [real.classics.transportUrl] }, f.host).then(() => {
+        equal(paths(f, '/catalog/'), ['/catalog/movie/ia-classics.json'], 'setup probes the first page the library asks for');
+        source = createSource({ addons: [classicsAddon()], approvedOrigins: [pages] }, f.host);
+        parent = source.libraries({}).items[0].id;
+        return source.browse({ parentId: parent, limit: 2 }, f.host);
+    }).then(page => {
+        equal(page.items.map(entry => entry.title), ['First Classic', 'Second Classic'], 'the first page lists');
+        return source.browse({ parentId: parent, limit: 2, cursor: page.cursor }, f.host);
+    }).then(page => {
+        equal(page.items.map(entry => entry.title), ['Third Classic'], 'later pages carry skip');
+        return source.browse({ parentId: parent, limit: 2, cursor: page.cursor }, f.host);
+    }).then(page => {
+        equal([page.items, page.exhausted], [[], true], 'an empty page ends the catalogue');
+        equal(paths(f, '/catalog/').slice(1), ['/catalog/movie/ia-classics.json', '/catalog/movie/ia-classics/skip=2.json',
+            '/catalog/movie/ia-classics/skip=3.json'], 'catalogue paths as Stremio requests them');
+        return source.details({ itemId: film, videoPreviews: false }, f.host);
+    }).then(value => {
+        equal(value.item.title, 'First Classic', 'details read the meta file');
+        return source.streams({ itemId: film }, f.host);
+    }).then(result => source.resolve({ itemId: film, stream: result.items[0].id }, f.host)).then(result => {
+        equal(result.streams.map(entry => entry.url), [pages + '/media/first.en.vtt'], 'add-on subtitles found');
+        equal(paths(f, '/meta/').concat(paths(f, '/stream/'), paths(f, '/subtitles/')), ['/meta/movie/iaf-first.json',
+            '/stream/movie/iaf-first.json', '/subtitles/movie/iaf-first.json'], 'meta, stream and subtitle paths carry no extra segment');
+        check(!f.requests.some(url => /\/\.json|skip=0\b/.test(url)), 'no empty extra segment or leading skip on the wire');
+        delete f.files['/stremio-classics/catalog/movie/ia-classics.json'];
+        return rejects(() => source.browse({ parentId: parent, limit: 2 }, f.host), 'http_404');
+    }).then(() => {
+        equal(f.logs.filter(entry => entry.message === 'Stremio operation failed').map(entry => entry.fields),
+            [{ operation: 'browse', code: 'http_404', addon: 'Classic Films 1900-1999' }], 'a failed read is logged by add-on name and code');
+        check(JSON.stringify(f.logs).indexOf('lu70707') < 0, 'add-on URLs stay out of logs');
+    });
+}
+
+export function runCatalogueContract() {
+    return sequence([staticHostCatalogue], run => run());
+}
