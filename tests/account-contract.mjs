@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: 0BSD
+// Stremio account mode against a scripted api.strem.io and add-ons. No live account is contacted.
+import { createSource } from '../logic/provider.mjs';
+
+const api = 'https://api.strem.io/api/';
+const email = 'viewer@example.org', password = 'correct horse battery staple', authKey = 'account-session-key';
+const cinemeta = 'https://cinemeta.example', streams = 'https://streams.example', catalogues = 'https://catalogues.example';
+const companion = 'https://cinemeta-catalogs.example', media = 'https://media.example', fresh = 'https://new.example';
+const streamsUrl = streams + '/private-token/manifest.json', cataloguesUrl = catalogues + '/manifest.json?key=private-query';
+const libraryId = 'library', server = 'http://127.0.0.1:11470';
+const film = JSON.stringify(['movie', 'tt001']), show = JSON.stringify(['series', 'tt002']);
+
+const cinemetaManifest = { id: 'com.linvo.cinemeta', name: 'Cinemeta', version: '3.0.0', resources: ['catalog', 'meta'],
+    types: ['movie', 'series'], idPrefixes: ['tt'], logo: 'https://cinemeta.example/logo.png', catalogs: [
+        { type: 'movie', id: 'top', name: 'Popular', extra: [{ name: 'genre', options: ['Drama', 'Comedy'] }, { name: 'search' }, { name: 'skip' }] },
+        { type: 'series', id: 'top', name: 'Popular', extra: [{ name: 'skip' }] },
+        { type: 'movie', id: 'year', name: 'By year', extra: [{ name: 'genre', isRequired: true, options: ['2020'] }] }] };
+const streamManifest = { id: 'example.streams', name: 'Streams', version: '1.0.0', resources: ['stream'], types: ['movie', 'series'],
+    idPrefixes: ['tt'], catalogs: [] };
+const keyedManifest = { id: 'example.keyed', name: 'Keyed', version: '1.0.0', resources: ['catalog'], types: ['movie', 'series'],
+    catalogs: [{ type: 'movie', id: 'top', name: 'Popular' }, { type: 'series', id: 'shows', name: 'New Shows' }] };
+const collection = [
+    { transportUrl: cinemeta + '/manifest.json', manifest: cinemetaManifest, flags: { official: true, protected: true } },
+    { transportUrl: 'http://127.0.0.1:11470/local-addon/manifest.json', manifest: { id: 'org.stremio.local', name: 'Local Files',
+        resources: ['catalog', 'meta', 'stream'], types: ['movie', 'other'], catalogs: [] }, flags: { official: true, protected: false } },
+    { transportUrl: streamsUrl, manifest: streamManifest, flags: { official: false, protected: false } },
+    { transportUrl: 'https://configure.example/manifest.json', manifest: Object.assign({}, streamManifest, { id: 'needs.setup',
+        behaviorHints: { configurable: true, configurationRequired: true } }) },
+    { transportUrl: 'http://public.example/manifest.json', manifest: streamManifest },
+    { transportUrl: cataloguesUrl, manifest: keyedManifest },
+    { transportUrl: 'https://addons.example/manifest.json', manifest: { id: 'addon.catalogs', name: 'Add-on catalogs',
+        resources: ['addon_catalog'], types: ['other'], catalogs: [] } },
+    { transportUrl: streamsUrl, manifest: streamManifest }
+];
+const state = (values) => Object.assign({ lastWatched: null, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0,
+    flaggedWatched: 0, duration: 0, video_id: null, watched: null, noNotif: false }, values);
+const hints = { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false };
+const library = [
+    { _id: 'tt001', name: 'Beta Film', type: 'movie', poster: 'https://images.example/beta.jpg', posterShape: 'poster', removed: false,
+        temp: false, _ctime: '2026-01-02T00:00:00Z', _mtime: '2026-03-01T00:00:00Z', behaviorHints: hints, state: state({
+            lastWatched: '2026-03-01T00:00:00Z', timeWatched: 600000, timeOffset: 600000, overallTimeWatched: 600000,
+            duration: 6000000, video_id: 'tt001' }) },
+    { _id: 'tt002', name: 'alpha Series', type: 'series', poster: 'https://images.example/alpha.jpg', posterShape: 'poster',
+        removed: false, temp: false, _ctime: '2026-01-03T00:00:00Z', _mtime: '2026-03-05T00:00:00Z', behaviorHints: hints, state: state({
+            lastWatched: '2026-03-05T00:00:00Z', timeWatched: 100000, timeOffset: 120000, overallTimeWatched: 900000,
+            timesWatched: 1, duration: 2400000, video_id: 'tt002:1:2', watched: 'tt002:1:2:2:eJyTZwAAAEAAIA==' }) },
+    { _id: 'tt003', name: 'Gamma Film', type: 'movie', poster: null, posterShape: 'poster', removed: false, temp: false,
+        _ctime: '2026-01-01T00:00:00Z', _mtime: '2026-01-01T00:00:00Z', behaviorHints: hints, state: { timesWatched: 2, flaggedWatched: 1 } },
+    { _id: 'tt004', name: 'Removed Film', type: 'movie', poster: null, posterShape: 'poster', removed: true, temp: false,
+        _ctime: '2026-01-04T00:00:00Z', _mtime: '2026-03-09T00:00:00Z', behaviorHints: hints, state: state({
+            lastWatched: '2026-03-09T00:00:00Z', timeOffset: 50000 }) },
+    { _id: 'tt005', name: 'Temporary Film', type: 'movie', poster: null, posterShape: 'poster', removed: true, temp: true,
+        _ctime: '2026-01-05T00:00:00Z', _mtime: '2026-03-07T00:00:00Z', behaviorHints: hints, state: state({
+            lastWatched: '2026-03-07T00:00:00Z', timeOffset: 30000, duration: 900000 }) },
+    { _id: '..', name: 'Malformed', type: 'movie', removed: false, temp: false, state: state({}) },
+    null
+];
+const metas = {
+    tt001: { id: 'tt001', type: 'movie', name: 'Beta Film', poster: 'https://images.example/beta.jpg', runtime: '100 min' },
+    tt002: { id: 'tt002', type: 'series', name: 'alpha Series', poster: 'https://images.example/alpha.jpg', videos: [
+        { id: 'tt002:1:2', season: 1, episode: 2, title: 'Second', thumbnail: 'https://episodes.example/tt002/1/2.jpg' },
+        { id: 'tt002:1:3', season: 1, episode: 3, title: 'Third' }] },
+    tt003: { id: 'tt003', type: 'movie', name: 'Gamma Film' },
+    tt009: { id: 'tt009', type: 'movie', name: 'Unsaved Film', poster: 'https://images.example/unsaved.jpg', runtime: '90 min' }
+};
+
+function equal(actual, expected, message) {
+    if (JSON.stringify(actual) !== JSON.stringify(expected))
+        throw new Error('account contract: ' + message + ': ' + JSON.stringify(actual));
+}
+function check(value, message) { if (!value) throw new Error('account contract: ' + message); }
+function rejects(operation, code) {
+    return Promise.resolve().then(operation).then(() => { throw new Error('account contract: expected ' + code); },
+        error => equal(error.message, code, 'error code ' + code));
+}
+function sequence(values, run) { return values.reduce((result, value) => result.then(() => run(value)), Promise.resolve()); }
+function flush() {
+    let chain = Promise.resolve();
+    for (let index = 0; index < 50; ++index) chain = chain.then(() => undefined);
+    return chain;
+}
+function copy(value) { return JSON.parse(JSON.stringify(value)); }
+function reply(data, status) { return { status: status || 200, body: JSON.stringify(data) }; }
+function nodes(value) {
+    let count = 1;
+    if (Array.isArray(value)) value.forEach(entry => { count += nodes(entry); });
+    else if (value && typeof value === 'object') Object.keys(value).forEach(name => { count += nodes(value[name]); });
+    return count;
+}
+function fixture() {
+    const f = { requests: [], events: [], logs: [], puts: [], logouts: [], collection: copy(collection), library: copy(library),
+        session: authKey, catalogMetas: [{ id: 'tt001', name: 'Beta Film', poster: 'https://images.example/beta.jpg',
+            background: 'https://art.example/beta.jpg' }, { id: 'tt006', name: 'Plain Film', poster: 'http://insecure.example/p.jpg' }] };
+    function account(method, body) {
+        if (method === 'login') {
+            equal([body.type, body.facebook, body.email], ['Login', false, email], 'login request shape');
+            return body.password === password ? reply({ result: { authKey: authKey, user: { _id: 'user-1', email: email } } })
+                : reply({ error: { code: 3, message: 'Wrong passphrase', wrongPass: true } });
+        }
+        if (body.authKey !== f.session) return reply({ error: { code: 1, message: 'Session does not exist' } });
+        if (method === 'addonCollectionGet') {
+            equal([body.type, body.update], ['AddonCollectionGet', true], 'collection request shape');
+            return reply({ result: { addons: f.collection, lastModified: '2026-03-01T00:00:00Z' } });
+        }
+        if (method === 'datastoreGet') {
+            equal([body.collection, body.ids, body.all], ['libraryItem', [], true], 'library request shape');
+            return reply({ result: f.library });
+        }
+        if (method === 'datastorePut') {
+            equal([body.collection, body.changes.length], ['libraryItem', 1], 'library write shape');
+            f.puts.push(body);
+            const index = f.library.findIndex(entry => entry && entry._id === body.changes[0]._id);
+            f.library.splice(index < 0 ? f.library.length : index, index < 0 ? 0 : 1, copy(body.changes[0]));
+            return reply({ result: { success: true } });
+        }
+        if (method === 'logout') {
+            f.logouts.push(body);
+            return reply({ result: { success: true } });
+        }
+        return reply({ error: { code: 404, message: 'unknown method' } });
+    }
+    f.host = {
+        capabilities: { originGrants: true, httpMetadata: true, search: true, downloads: true, userState: true, reporting: true },
+        emit: (type, payload) => f.events.push({ type: type, payload: copy(payload) }),
+        log: (level, message, fields) => f.logs.push({ level: level, message: message, fields: fields }),
+        http: (url, request) => {
+            f.requests.push({ url: url, request: request || {} });
+            if (url.startsWith(api)) {
+                equal([request.method, request.headers['Content-Type']], ['POST', 'application/json'], 'API requests are JSON posts');
+                return Promise.resolve(account(url.slice(api.length), JSON.parse(request.body)));
+            }
+            if (request && request.method === 'HEAD') return Promise.resolve({ status: 200, body: '', headers: {
+                'content-type': 'video/mp4', 'content-length': '1234' } });
+            if (url === cinemeta + '/catalog/movie/top/skip=0.json')
+                return Promise.resolve({ status: 307, body: '', location: companion + '/top/catalog/movie/top/skip=0.json' });
+            if (url.startsWith(companion)) return Promise.resolve(reply({ metas: f.catalogMetas }));
+            if (url === server + '/settings') return Promise.resolve(reply({ values: { serverVersion: '4.20.8' } }));
+            if (url.startsWith(cinemeta + '/catalog/series/')) return Promise.resolve(reply({ metas: [metas.tt002] }));
+            const metaMatch = /^https:\/\/cinemeta\.example\/meta\/(movie|series)\/(tt\d+)\.json$/.exec(url);
+            if (metaMatch) return Promise.resolve(metas[metaMatch[2]] ? reply({ meta: metas[metaMatch[2]] }) : reply({}, 404));
+            if (url.startsWith(streams + '/private-token/stream/')) return Promise.resolve(reply({ streams: [
+                { name: 'Media host', url: media + '/film.mp4' }, { name: 'Add-on host', url: streams + '/direct/film.mp4' }] }));
+            if (url.startsWith(catalogues)) {
+                check(/\.json\?key=private-query$/.test(url), 'account transport query follows the resource path');
+                return Promise.resolve(reply({ metas: [{ id: 'tt007', name: 'Keyed Film' }] }));
+            }
+            return Promise.resolve(reply({}, 404));
+        }
+    };
+    return f;
+}
+const signedIn = { account: { authKey: authKey, user: 'user-1', email: email }, server: '', pendingAddons: [], mediaOrigins: [],
+    artworkOrigins: [], skipped: 5, approvedOrigins: [cinemeta, streams, catalogues, companion], addons: [
+        { url: cinemeta + '/manifest.json', manifest: cinemetaManifest }, { url: streamsUrl, manifest: streamManifest },
+        { url: cataloguesUrl, manifest: keyedManifest }] };
+function live(f, changes) {
+    const source = createSource(Object.assign(copy(signedIn), changes || {}), f.host);
+    return flush().then(() => source);
+}
+function secretsAbsent(f, message) {
+    const logs = JSON.stringify(f.logs);
+    [password, authKey, email, 'private-token', 'private-query'].forEach(secret => check(logs.indexOf(secret) < 0, message + ' (logs)'));
+    check(JSON.stringify(f.events).indexOf(password) < 0, message + ' (configuration)');
+}
+
+function signIn() {
+    const f = fixture();
+    const again = createSource({ setupContext: { accountId: 'a', serverId: '', serverName: '', serverOrigin: '', purpose: 'reconnect' },
+        setupAccount: copy(signedIn) }, f.host);
+    equal(again.configuration({}), { mode: 'setup' }, 'a reconnect draft shows QML nothing of the saved account');
+    const source = createSource({ setupContext: { accountId: '', serverId: '', serverName: '', serverOrigin: '', purpose: 'addProfile' } }, f.host);
+    return rejects(() => source.signIn({ email: email, password: 'wrong' }, f.host), 'wrong_credentials').then(() => {
+        equal(f.events.length, 0, 'a refused sign-in persists nothing');
+        return rejects(() => source.signIn({ email: '  ', password: password }, f.host), 'credentials_required');
+    }).then(() => rejects(() => source.finishSignIn({}, f.host), 'sign_in_required'))
+        .then(() => source.signIn({ email: ' ' + email + ' ', password: password }, f.host)).then(result => {
+            equal(result, { origins: [cinemeta, streams, catalogues], addons: 3, skipped: 5 },
+                'usable add-on hosts in account order; local, unconfigured, plain-HTTP, unsupported and duplicate add-ons skipped');
+            equal(f.events.length, 0, 'nothing is persisted before sign-in finishes');
+            return source.inspectAccount({}, f.host);
+        }).then(result => {
+            equal(result.origins, [companion], 'companion catalogue host found without contacting it');
+            check(!f.requests.some(entry => entry.url.startsWith(companion)), 'companion host not contacted before its grant');
+            check(f.requests.some(entry => entry.url === catalogues + '/catalog/movie/top.json?key=private-query'), 'query-string add-on probed');
+            return source.finishSignIn({}, f.host);
+        }).then(result => {
+            equal(result, { account: 'stremio:user-1', label: 'Stremio', detail: email + ' · 3 add-ons (5 skipped)' },
+                'login result carries no credential or configuration');
+            const saved = f.events.filter(event => event.type === 'configuration');
+            equal(saved.length, 1, 'one private configuration write');
+            const configuration = saved[0].payload;
+            equal(configuration.account, { authKey: authKey, user: 'user-1', email: email }, 'only the session key and email are kept');
+            equal(configuration.addons.map(addon => addon.url), [cinemeta + '/manifest.json', streamsUrl, cataloguesUrl],
+                'account order with the transport query kept');
+            equal(configuration.approvedOrigins, [cinemeta, streams, catalogues, companion], 'add-on and companion hosts trusted');
+            equal(configuration.mediaOrigins, [], 'no media host is trusted by signing in');
+            equal(configuration.addons[0].manifest, { id: 'com.linvo.cinemeta', name: 'Cinemeta', types: ['movie', 'series'],
+                resources: ['catalog', 'meta'], catalogs: [{ type: 'movie', id: 'top', name: 'Popular', extraSupported: ['genre', 'search', 'skip'] },
+                    { type: 'series', id: 'top', name: 'Popular', extraSupported: ['skip'] }], idPrefixes: ['tt'] },
+            'persisted manifests keep only what requests use');
+            equal(Object.keys(source.describe().capabilities).sort(), ['downloads', 'httpMetadata', 'originGrants', 'reporting',
+                'search', 'userState'], 'account offers user state and reporting');
+            const shown = JSON.stringify(source.configuration());
+            [authKey, password, 'private-token', 'private-query'].forEach(secret => check(shown.indexOf(secret) < 0, 'account screen gets no secrets'));
+            secretsAbsent(f, 'password, session key and add-on keys stay out of logs');
+        });
+}
+
+function addonBounds() {
+    const f = fixture();
+    const options = Array.from({ length: 40 }, (_, index) => 'Genre ' + index);
+    f.collection = Array.from({ length: 34 }, (_, index) => ({ transportUrl: 'https://addon' + index + '.example/manifest.json',
+        manifest: { id: 'bulk.' + index, name: 'Bulk ' + index, description: 'x'.repeat(500), resources: ['catalog', 'meta'], types: ['movie'],
+            catalogs: Array.from({ length: 30 }, (_, catalog) => ({ type: 'movie', id: 'c' + catalog, name: 'Catalogue ' + catalog,
+                extra: [{ name: 'genre', options: options }, { name: 'skip' }] })) } }));
+    const source = createSource({}, f.host);
+    return source.signIn({ email: email, password: password }, f.host).then(result => {
+        equal([result.addons, result.skipped], [32, 2], 'at most 32 account add-ons');
+        return source.finishSignIn({}, f.host);
+    }).then(() => {
+        const configuration = f.events.find(event => event.type === 'configuration').payload;
+        check(nodes(configuration) < 5000 && JSON.stringify(configuration).length * 2 < 256 * 1024,
+            'configuration stays within Spool event bounds');
+        equal(configuration.addons.reduce((total, addon) => total + addon.manifest.catalogs.length, 0), 96, 'catalogue bound');
+    });
+}
+
+function refreshAndPermissions() {
+    const f = fixture();
+    let source, rows;
+    return live(f).then(value => {
+        source = value;
+        rows = source.libraries({}).items.map(entry => entry.id);
+        equal(f.requests.filter(entry => entry.url === api + 'addonCollectionGet').length, 1, 'collection refreshed on start');
+        equal(f.events.length, 0, 'unchanged collection writes nothing');
+        f.collection = [collection[0], collection[5], { transportUrl: fresh + '/manifest.json', manifest: Object.assign({}, streamManifest,
+            { id: 'fresh', name: 'Fresh' }) }];
+        return source.refreshAccount({}, f.host);
+    }).then(summary => {
+        equal(summary.addons.map(addon => addon.name), ['Cinemeta', 'Keyed'], 'removed add-on dropped');
+        equal(summary.pending, [{ name: 'Fresh', origin: fresh }], 'add-on on an ungranted host waits');
+        equal(source.libraries({}).items.map(entry => entry.id), rows, 'Home rows keep their IDs when an earlier add-on goes');
+        const saved = f.events.filter(event => event.type === 'configuration');
+        equal(saved.length, 1, 'changed collection written once');
+        equal(saved[0].payload.addons.map(addon => addon.url), [cinemeta + '/manifest.json', cataloguesUrl], 'only usable add-ons active');
+        return source.refreshAccount({}, f.host);
+    }).then(() => {
+        equal(f.events.filter(event => event.type === 'configuration').length, 1, 'repeated refresh is quiet');
+        return rejects(() => source.approveOrigin({ origin: 'https://elsewhere.example', purpose: 'connection' }), 'invalid_origin');
+    }).then(() => {
+        source.approveOrigin({ origin: fresh, purpose: 'connection' });
+        return source.refreshAccount({}, f.host);
+    }).then(summary => {
+        equal([summary.addons.map(addon => addon.name), summary.pending], [['Cinemeta', 'Keyed', 'Fresh'], []], 'granted add-on joins in order');
+        f.session = 'expired';
+        return rejects(() => source.refreshAccount({}, f.host), 'http_401');
+    }).then(() => rejects(() => source.browse({ parentId: libraryId, limit: 10 }, f.host), 'http_401')).then(() => {
+        f.session = authKey;
+        return source.signOut({}, f.host);
+    }).then(() => {
+        equal(f.logouts, [{ type: 'Logout', authKey: authKey }], 'sign-out ends the Stremio session');
+        secretsAbsent(f, 'refresh keeps secrets out of logs');
+    });
+}
+
+function libraryAndResume() {
+    const f = fixture();
+    let source;
+    const page = (args) => source.browse(Object.assign({ parentId: libraryId, limit: 10 }, args), f.host)
+        .then(result => result.items.map(entry => JSON.parse(entry.id)[1]));
+    return live(f).then(value => {
+        source = value;
+        const libraries = source.libraries({}).items;
+        equal(libraries[0], { id: libraryId, title: 'Stremio' }, 'one Stremio library first');
+        equal(libraries.slice(1).map(entry => [entry.title, entry.collectionType, entry.placement]), [
+            ['Cinemeta · Popular · Movies', 'movies', 'home'], ['Popular · Series', 'tvshows', 'home'],
+            ['Keyed · Popular · Movies', 'movies', 'home'], ['New Shows', 'tvshows', 'home']], 'catalogues are titled Home rows');
+        return page({ sortBy: 'SortName', sortOrder: 'Ascending' });
+    }).then(ids => {
+        equal(ids, ['tt002', 'tt001', 'tt003'], 'saved items only, by name');
+        return page({ sortBy: 'DatePlayed', sortOrder: 'Descending' });
+    }).then(ids => {
+        equal(ids, ['tt002', 'tt001', 'tt003'], 'last watched first');
+        return page({ sortBy: 'DateCreated', sortOrder: 'Ascending' });
+    }).then(ids => {
+        equal(ids, ['tt003', 'tt001', 'tt002'], 'date added');
+        return page({ filters: { includeItemTypes: ['Movie'], filters: ['IsResumable'] } });
+    }).then(ids => {
+        equal(ids, ['tt001'], 'type and progress filters');
+        return source.browse({ parentId: libraryId, limit: 1, sortBy: 'SortName', sortOrder: 'Ascending' }, f.host);
+    }).then(result => {
+        equal([result.items.length, result.cursor, result.exhausted], [1, '1', false], 'library pages');
+        return source.browse({ parentId: libraryId, limit: 10, filters: { includeItemTypes: ['Movie'] }, sortBy: 'SortName' }, f.host);
+    }).then(result => {
+        equal(result.items[0], { id: film, title: 'Beta Film', type: 'Movie', favorite: true, posterTag: 'https://images.example/beta.jpg',
+            runtimeTicks: 60000000000, datePlayed: '2026-03-01T00:00:00Z', dateCreated: '2026-01-02T00:00:00Z', played: false,
+            playCount: 0, resumeTicks: 6000000000 }, 'library entry with progress in ticks');
+        equal([result.items[1].played, result.items[1].playCount], [true, 2], 'watched count');
+        equal(f.requests.filter(entry => entry.url === api + 'datastoreGet').length, 1, 'library read is cached briefly');
+        return source.filterOptions({ parentId: libraryId }, f.host);
+    }).then(options => {
+        equal(options, { itemTypes: [{ label: 'Movies', value: 'Movie' }, { label: 'Series', value: 'Series' }],
+            supported: ['includeItemTypes', 'filters:IsPlayed', 'filters:IsUnplayed', 'filters:IsResumable'] }, 'declared filters');
+        return rejects(() => source.filterOptions({ parentId: source.libraries({}).items[1].id }, f.host), 'unsupported_operation');
+    }).then(() => source.resume({ limit: 10 }, f.host)).then(result => {
+        equal(result.items.map(entry => entry.id), [JSON.stringify(['movie', 'tt005']), JSON.stringify(['series', 'tt002:1:2', 'tt002']), film],
+            'Continue Watching: in progress, temporary included, newest first');
+        equal(result.items[1], { id: JSON.stringify(['series', 'tt002:1:2', 'tt002']), title: 'Episode 2', type: 'Episode', seriesId: show,
+            seriesName: 'alpha Series', season: 1, episode: 2, seasonId: JSON.stringify([show, '1']),
+            seriesPosterTag: 'https://images.example/alpha.jpg', posterTag: 'https://images.example/alpha.jpg', resumeTicks: 1200000000,
+            runtimeTicks: 24000000000, datePlayed: '2026-03-05T00:00:00Z' }, 'series resume is its episode');
+        return source.latest({ parentId: libraryId, limit: 120 }, f.host);
+    }).then(result => {
+        equal([result.items.map(entry => JSON.parse(entry.id)[1]), result.exhausted], [['tt002', 'tt001', 'tt003'], true], 'recently added');
+        return source.latest({ parentId: source.libraries({}).items[2].id, limit: 20 }, f.host);
+    }).then(result => {
+        equal(result.items.map(entry => entry.title), ['alpha Series'], 'catalogue Home row is its first page');
+        return source.details({ itemId: show }, f.host);
+    }).then(result => {
+        equal([result.item.favorite, result.item.played, result.item.resumeTicks], [true, undefined, undefined], 'series state stays series-level');
+        return source.details({ itemId: JSON.stringify(['series', 'tt002:1:2', 'tt002']) }, f.host);
+    }).then(result => {
+        equal([result.item.title, result.item.resumeTicks], ['Second', 1200000000], 'episode details carry its position');
+        return source.resume({ limit: 10 }, f.host);
+    }).then(result => {
+        equal(result.items[1].thumbTag, 'https://episodes.example/tt002/1/2.jpg', 'loaded metadata enriches Continue Watching');
+    });
+}
+
+function progressWrites() {
+    const f = fixture();
+    const realNow = Date.now, start = realNow();
+    let now = start, source;
+    Date.now = () => now;
+    const last = () => f.puts[f.puts.length - 1].changes[0];
+    const episode = JSON.stringify(['series', 'tt002:1:3', 'tt002']);
+    return live(f).then(value => {
+        source = value;
+        return source.report({ event: 'start', itemId: film, positionTicks: '6500000000' }, f.host);
+    }).then(() => {
+        equal(f.puts.length, 1, 'start writes');
+        equal(f.puts[0].authKey, authKey, 'writes use the session');
+        const item = last();
+        equal([item._id, item.state.timeOffset, item.state.timeWatched, item.state.video_id, item.removed, item.behaviorHints],
+            ['tt001', 650000, 600000, 'tt001', false, hints], 'position written on the whole item');
+        check(item._mtime !== library[0]._mtime && item.state.lastWatched !== library[0].state.lastWatched, 'write times updated');
+        now += 5000;
+        return source.report({ event: 'progress', itemId: film, positionTicks: '6550000000' }, f.host);
+    }).then(() => {
+        equal(f.puts.length, 1, 'frequent progress is throttled');
+        now += 61000;
+        return source.report({ event: 'progress', itemId: film, positionTicks: '7000000000' }, f.host);
+    }).then(() => {
+        equal([last().state.timeOffset, last().state.timeWatched, last().state.overallTimeWatched], [700000, 650000, 650000],
+            'watch time grows by played time');
+        return source.report({ event: 'stop', itemId: film, positionTicks: '55000000000' }, f.host);
+    }).then(() => {
+        equal(last().state.timeOffset, 0, 'stopping in the credits clears the position');
+        return source.played({ itemId: film, value: true }, f.host);
+    }).then(() => {
+        equal([last().state.timesWatched, last().state.flaggedWatched, last().state.timeOffset], [1, 1, 0], 'marked watched');
+        return source.report({ event: 'start', itemId: episode, positionTicks: '100000000' }, f.host);
+    }).then(() => {
+        const item = last();
+        equal([item._id, item.state.video_id, item.state.timeWatched, item.state.overallTimeWatched, item.state.timeOffset,
+            item.state.watched], ['tt002', 'tt002:1:3', 0, 1000000, 10000, 'tt002:1:2:2:eJyTZwAAAEAAIA=='], 'next episode recorded on its series');
+        return source.report({ event: 'start', itemId: JSON.stringify(['movie', 'tt009']), positionTicks: '0' }, f.host);
+    }).then(() => {
+        const item = last();
+        equal([item._id, item.name, item.type, item.poster, item.removed, item.temp, item.state.duration],
+            ['tt009', 'Unsaved Film', 'movie', 'https://images.example/unsaved.jpg', true, true, 5400000],
+            'an unsaved title joins as temporary, like Stremio playback');
+        return source.progress({ itemId: JSON.stringify(['movie', 'tt005']), positionTicks: '0' }, f.host);
+    }).then(() => {
+        equal([last()._id, last().state.timeOffset], ['tt005', 0], 'clear progress');
+        return source.favorite({ itemId: JSON.stringify(['movie', 'tt003']), value: false }, f.host);
+    }).then(() => {
+        equal([last()._id, last().removed, last().temp], ['tt003', true, false], 'unfavourite removes from the library');
+        equal(Object.keys(last().state).sort(), Object.keys(state({})).sort(), 'a whole item replaces a partial state without losing fields');
+        return source.favorite({ itemId: JSON.stringify(['movie', 'tt009']), value: true }, f.host);
+    }).then(() => {
+        equal([last()._id, last().removed, last().temp], ['tt009', false, false], 'favourite saves to the library');
+        check(f.events.some(event => event.type === 'changed' && event.payload.itemId === JSON.stringify(['movie', 'tt009'])), 'change announced');
+        const writes = f.puts.length, events = f.events.length;
+        return source.favorite({ itemId: JSON.stringify(['movie', 'tt009']), value: true }, f.host)
+            .then(() => equal([f.puts.length, f.events.length], [writes, events], 'unchanged state is not rewritten or announced'));
+    }).then(() => source.browse({ parentId: libraryId, limit: 10, sortBy: 'SortName' }, f.host)).then(result => {
+        equal(result.items.map(entry => JSON.parse(entry.id)[1]), ['tt002', 'tt001', 'tt009'], 'library reflects writes');
+        return rejects(() => source.played({ itemId: JSON.stringify([show, '1']), value: true }, f.host), 'invalid_item_id');
+    }).then(() => rejects(() => source.report({ event: 'progress', itemId: film, positionTicks: '-1' }, f.host), 'invalid_position'))
+        .then(() => { Date.now = realNow; }, error => { Date.now = realNow; throw error; });
+}
+
+function consentAndArtwork() {
+    const f = fixture();
+    let source, ids;
+    return live(f).then(value => {
+        source = value;
+        return source.streams({ itemId: film }, f.host);
+    }).then(result => {
+        ids = result.items.map(row => row.id);
+        return source.resolve({ itemId: film, stream: ids[0] }, f.host);
+    }).then(result => {
+        equal(result.pick ? [result.pick.kind, result.pick.origin] : result.url, ['consent', media], 'new media host still needs consent');
+        return source.resolve({ itemId: film, stream: ids[1] }, f.host);
+    }).then(result => {
+        equal(result.pick ? [result.pick.kind, result.pick.origin] : result.url, ['consent', streams], 'a trusted add-on host is not a trusted media host');
+        check(!f.requests.some(entry => entry.request.method === 'HEAD'), 'no media contact before consent');
+        source.approveOrigin({ origin: streams });
+        equal(f.events.filter(event => event.type === 'configuration').pop().payload.mediaOrigins, [streams], 'consent persisted');
+        return source.resolve({ itemId: film, stream: ids[1] }, f.host);
+    }).then(result => {
+        equal(result.url, streams + '/direct/film.mp4', 'approved media plays');
+        return source.browse({ parentId: source.libraries({}).items[1].id, limit: 10 }, f.host);
+    }).then(result => {
+        equal(result.items.map(entry => [entry.posterTag, entry.backdropTag]), [['https://images.example/beta.jpg', 'https://art.example/beta.jpg'],
+            [undefined, undefined]], 'artwork hosts used by account add-ons approved; plain HTTP artwork omitted');
+        return flush();
+    }).then(() => {
+        equal(f.events.filter(event => event.type === 'configuration').pop().payload, { artworkOrigins: ['https://images.example',
+            'https://art.example'] }, 'approved artwork hosts persisted');
+        f.catalogMetas = Array.from({ length: 20 }, (_, index) => ({ id: 'tt1' + index, name: 'Film ' + index,
+            poster: 'https://art' + index + '.example/poster.jpg' }));
+        return source.browse({ parentId: source.libraries({}).items[1].id, limit: 20 }, f.host);
+    }).then(result => {
+        equal(result.items.filter(entry => entry.posterTag).length, 14, 'artwork approval is bounded');
+        secretsAbsent(f, 'playback keeps secrets out of logs');
+    });
+}
+
+function accountServer() {
+    const f = fixture();
+    const saved = () => f.events.filter(event => event.type === 'configuration').pop().payload;
+    let source;
+    return live(f).then(value => {
+        source = value;
+        return source.saveServer({ server: server }, f.host);
+    }).then(summary => {
+        equal([summary.server, saved().server, saved().approvedOrigins.includes(server)], [server, server, true], 'server saved and trusted');
+        return source.saveServer({ server: '' }, f.host);
+    }).then(summary => {
+        equal([summary.server, saved().approvedOrigins], ['', signedIn.approvedOrigins], 'a cleared server is no longer trusted');
+    });
+}
+
+function manualUnchanged() {
+    const f = fixture();
+    const source = createSource({ addons: [{ url: cinemeta + '/manifest.json', manifest: cinemetaManifest }], approvedOrigins: [cinemeta] }, f.host);
+    return flush().then(() => {
+        check(!f.requests.some(entry => entry.url.startsWith(api)), 'manual mode never contacts Stremio accounts');
+        equal(source.libraries({}).items.map(entry => [entry.title, entry.placement]), [['Cinemeta · Popular', undefined],
+            ['Cinemeta · Popular', undefined]], 'manual catalogues stay libraries');
+        equal(Object.keys(source.describe().capabilities).sort(), ['httpMetadata', 'originGrants', 'search'], 'no account offers');
+        equal(source.configuration({}).mode, 'manual', 'manual settings screen');
+        return source.resume({ limit: 10 }, f.host);
+    }).then(result => {
+        equal(result.items, [], 'no Continue Watching without an account');
+        return rejects(() => source.report({ event: 'start', itemId: film, positionTicks: '0' }, f.host), 'unsupported_capability');
+    }).then(() => rejects(() => source.validateUrls({ addons: [cataloguesUrl] }), 'invalid_manifest_url'));
+}
+
+export function runAccountContract() {
+    return sequence([signIn, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, consentAndArtwork, accountServer,
+        manualUnchanged],
+        run => run());
+}

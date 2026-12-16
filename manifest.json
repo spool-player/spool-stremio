@@ -12,9 +12,13 @@
     "search",
     "downloads",
     "originGrants",
-    "httpMetadata"
+    "httpMetadata",
+    "userState",
+    "reporting"
   ],
-  "origins": [],
+  "origins": [
+    "https://api.strem.io"
+  ],
   "ui": {
     "login": "ui/Addons.qml",
     "settings": "ui/Addons.qml",
