@@ -13,6 +13,8 @@ const accountAddonLimit = 32, catalogueLimit = 96, companionLimit = 16, artworkO
 // Spool drops configuration events above 5000 nodes or 256 KiB; leave room for the other keys.
 const addonNodes = 4000, addonBytes = 192 * 1024;
 const ticksPerMs = 10000, progressWriteMs = 60000, libraryTtlMs = 30000;
+// Companion probing stops well inside Spool's 15 s operation deadline.
+const inspectMs = 8000;
 const typeLabels = { movie: 'Movies', series: 'Series', channel: 'Channels', tv: 'TV' };
 const typeWords = { movie: /\b(movies?|films?)\b/i, series: /\b(series|shows?|tv)\b/i, channel: /\bchannels?\b/i, tv: /\btv\b/i };
 function fail(code) { throw new Error(code); }
@@ -1167,20 +1169,26 @@ export function createSource(configuration, sourceHost) {
             });
         },
         // Step 2, once those hosts are granted: name the companion catalogue hosts their catalogues redirect to.
+        // Bounded so slow add-ons cannot fail sign-in; a host found later waits for consent in settings.
+        // Only HTTPS hosts are granted unasked: a redirect never opens a private-network address.
         inspectAccount: (args, host) => {
             const attempt = signin;
             if (!attempt) fail('sign_in_required');
             const allowed = unique(attempt.addons.map(addonOrigin)), found = [];
-            return pool(attempt.addons.map((addon, index) => ({ addon: addon, index: index })), 4, entry => {
+            let expired = false;
+            const probes = pool(attempt.addons.map((addon, index) => ({ addon: addon, index: index })), 4, entry => {
                 const catalog = firstCatalog(entry.addon.manifest);
-                if (!catalog) return undefined;
+                if (!catalog || expired) return undefined;
                 return companion(host, catalogProbe(entry.addon, catalog), allowed, 0).then(origin => { found[entry.index] = origin; }, error => {
                     if (cancelled(error)) throw error;
                     log(host, 'warn', 'Stremio add-on inspection failed', { code: error.message });
                 });
-            }).then(() => {
+            });
+            probes.catch(() => undefined);
+            return (host.delay ? Promise.race([probes, host.delay(inspectMs)]) : probes).then(() => {
+                expired = true;
                 if (signin !== attempt) fail('configuration_changed');
-                attempt.companions = unique(found.filter(origin => origin)).slice(0, companionLimit);
+                attempt.companions = unique(found.filter(origin => origin && origin.startsWith('https://'))).slice(0, companionLimit);
                 return { origins: attempt.companions };
             });
         },

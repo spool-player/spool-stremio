@@ -74,11 +74,12 @@ function rejects(operation, code) {
         error => equal(error.message, code, 'error code ' + code));
 }
 function sequence(values, run) { return values.reduce((result, value) => result.then(() => run(value)), Promise.resolve()); }
-function flush() {
+function ticks(count) {
     let chain = Promise.resolve();
-    for (let index = 0; index < 50; ++index) chain = chain.then(() => undefined);
+    for (let index = 0; index < count; ++index) chain = chain.then(() => undefined);
     return chain;
 }
+function flush() { return ticks(50); }
 function copy(value) { return JSON.parse(JSON.stringify(value)); }
 function reply(data, status) { return { status: status || 200, body: JSON.stringify(data) }; }
 function nodes(value) {
@@ -207,6 +208,34 @@ function signIn() {
             const shown = JSON.stringify(source.configuration());
             [authKey, password, 'private-token', 'private-query'].forEach(secret => check(shown.indexOf(secret) < 0, 'account screen gets no secrets'));
             secretsAbsent(f, 'password, session key and add-on keys stay out of logs');
+        });
+}
+
+// A stalled add-on must not run sign-in past Spool's operation deadline, and a redirect must not
+// get a private-network host granted unasked.
+function inspectionBounds() {
+    const f = fixture(), http = f.host.http;
+    let budget = 0;
+    f.collection = [collection[0], collection[5], { transportUrl: 'https://slow.example/manifest.json',
+        manifest: Object.assign({}, keyedManifest, { id: 'slow', name: 'Slow' }) }];
+    f.host.http = (url, request) => {
+        if (url.startsWith('https://slow.example/')) return new Promise(() => undefined);
+        if (url.startsWith(catalogues + '/catalog/')) return Promise.resolve({ status: 302, body: '', location: 'http://192.168.1.20:8080/top.json' });
+        return http(url, request);
+    };
+    f.host.delay = milliseconds => {
+        budget = milliseconds;
+        return ticks(200);
+    };
+    const source = createSource({}, f.host);
+    return source.signIn({ email: email, password: password }, f.host)
+        .then(() => Promise.race([source.inspectAccount({}, f.host), ticks(2000).then(() => 'stalled')])).then(result => {
+            equal(result.origins, [companion], 'companion hosts found in time; private-network redirects left for consent');
+            check(budget > 0 && budget < 15000, 'inspection ends inside the operation deadline');
+            return source.finishSignIn({}, f.host);
+        }).then(() => {
+            const configuration = f.events.find(event => event.type === 'configuration').payload;
+            check(configuration.approvedOrigins.indexOf('http://192.168.1.20:8080') < 0, 'private-network host not trusted');
         });
 }
 
@@ -498,7 +527,7 @@ function manualUnchanged() {
 }
 
 export function runAccountContract() {
-    return sequence([signIn, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
+    return sequence([signIn, inspectionBounds, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
         accountServer, manualUnchanged],
         run => run());
 }
