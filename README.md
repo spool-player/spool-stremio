@@ -17,8 +17,9 @@ Install from `https://github.com/spool-player/spool-stremio` in Spool's provider
 Enter the email and password you use at web.stremio.com. The password goes only to
 `api.strem.io` (the manifest's one pre-approved origin) and is never stored, logged or returned
 to the screen; the account keeps only Stremio's session key and the email for display. Signing in
-takes the account's add-ons in its order (up to 32) and grants their hosts, and the companion
-catalogue hosts their first catalogues redirect to, with no further questions. Add-ons Spool
+takes the account's add-ons in its order (up to 32) and grants their hosts, and the HTTPS companion
+catalogue hosts their first catalogues redirect to within a few seconds, with no further questions;
+other redirect hosts wait for consent in the account's settings. Add-ons Spool
 cannot use are skipped and counted: Local Files, add-ons that need configuring, plain-HTTP public
 hosts and add-ons without catalogue/metadata/stream/subtitle resources. Transport URLs may keep a
 query string; it follows each resource path as in stremio-core.
@@ -26,7 +27,8 @@ query string; it follows each resource path as in stremio-core.
 The account has one library, **Stremio**, with your saved items and their progress; add-on
 catalogues are Home rows (`placement: "home"`, shown as libraries by Spool versions that predate
 it). Continue Watching, progress, played and favourite (library membership) write back to the
-account. The add-on list refreshes when the account starts and when its settings open; add-ons on
+account, each from the entry as Stremio holds it at that moment. Played on an episode is recorded
+only for the series' current episode: Stremio's per-episode watched marks are not written. The add-on list refreshes when the account starts and when its settings open; add-ons on
 a host the account has not granted wait there for Spool's consent prompt, one per host. Artwork
 hosts used by the account's add-ons are approved automatically, up to 16. Selecting a stream still
 asks before connecting to a new media host, even an add-on's own host. Add a streaming server in
