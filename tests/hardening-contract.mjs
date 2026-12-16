@@ -127,6 +127,55 @@ function redirectConsent() {
     });
 }
 
+// Add-ons can answer from another host: an archive add-on on Vercel answers its manifest and streams with a 307 to a
+// second deployment. Set up by URL, that host is named for the same consent as a companion catalogue host, before
+// Spool contacts it, and a stream request that meets it later lists the add-on with the host to allow rather than
+// failing. Plain-HTTP and local-network destinations are never offered.
+function redirectingAddon() {
+    const front = 'https://front.example', back = 'https://back.example', film = JSON.stringify(['movie', 'tt001']);
+    const archive = { id: 'archive', name: 'Archive', types: ['movie'], resources: ['stream'], idPrefixes: ['tt'], catalogs: [] };
+    let target = back;
+    const { host, requests } = fixture(url => {
+        if (url.startsWith(front + '/')) return redirect(target + url.slice(front.length));
+        if (url === back + manifestPath) return reply(archive);
+        if (url.startsWith(back + '/' + secret + '/stream/')) return reply({ streams: [{ name: 'Archive film', url: media + '/film.mp4' }] });
+        return reply({}, 404);
+    }, {});
+    const setup = { addons: [front + manifestPath] }, allowed = { addons: setup.addons, imageOrigins: [back] };
+    const streams = source => source.streams({ itemId: film }, host).then(result => result.items.map(entry =>
+        [entry.title, entry.kind, entry.disabled, entry.reason, entry.origin]));
+    let source = createSource({}, host);
+    return source.inspectConnections(setup, host).then(result => {
+        equal([result.origins, result.connections], [[back], [{ origin: back, addon: front, purpose: 'Add-on server' }]],
+            'a manifest host is named by origin and purpose, never by path');
+        equal(requests.some(entry => entry.url.startsWith(back)), false, 'and not contacted before consent');
+        return source.inspectConnections(allowed, host);
+    }).then(result => {
+        equal(result.origins, [], 'once allowed, the manifest reads');
+        return source.configure(allowed, host);
+    }).then(result => streams(createSource(result.configuration, host))).then(rows => {
+        equal(rows, [['Archive film', 'HTTP', false, '', undefined]], 'streams follow the allowed host');
+        source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
+        requests.length = 0;
+        return streams(source);
+    }).then(rows => {
+        equal(rows, [['Archive', 'Add-on', true, 'connection_required', back]], 'a stream add-on that meets a new host asks for it');
+        equal(requests.some(entry => entry.url.startsWith(back)), false, 'without contacting it');
+        equal(source.configuration({}).connections, [back], 'settings list it too');
+        source.approveOrigin({ origin: back, purpose: 'connection' });
+        return streams(source);
+    }).then(rows => {
+        equal(rows, [['Archive film', 'HTTP', false, '', undefined]], 'once allowed, the add-on lists its streams');
+        equal(source.configuration({}).connections, [], 'and the connection is no longer waiting');
+        target = 'http://192.168.1.20';
+        source = createSource({ addons: [{ url: front + manifestPath, manifest: archive }], approvedOrigins: [front] }, host);
+        return rejects(() => source.streams({ itemId: film }, host), 'redirect_origin_not_allowed');
+    }).then(() => {
+        equal(source.configuration({}).connections, [], 'a local-network destination is not offered');
+        return rejects(() => createSource({}, host).inspectConnections(setup, host), 'redirect_origin_not_allowed');
+    });
+}
+
 function serverSettings() {
     const { source, host, requests, events } = fixture(url => url === addon + manifestPath ? reply(basic) : settings, {});
     const setup = { addons: [addon + manifestPath], server: server + '/streaming/' };
@@ -474,6 +523,6 @@ function streamRefreshRace() {
 }
 
 export function runHardeningContract() {
-    return sequence([urlsAndManifests, redirectConsent, serverSettings, errorRedaction, catalogAndEpisodes,
+    return sequence([urlsAndManifests, redirectConsent, redirectingAddon, serverSettings, errorRedaction, catalogAndEpisodes,
         mediaAndSubtitles, torrentFilesAndRetry, subtitleDeadline, configurationRaces, streamRefreshRace], run => run());
 }

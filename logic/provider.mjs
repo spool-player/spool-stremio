@@ -92,7 +92,7 @@ function parseUrl(value) {
     if (scheme === 'http' && !local) fail('https_required');
     const origin = scheme + '://' + host + (port && port !== (scheme === 'https' ? 443 : 80) ? ':' + port : '');
     const path = cleanPath(match[4] || '/'), query = match[5] || '';
-    return { url: origin + path + query, origin: origin, path: path, query: query };
+    return { url: origin + path + query, origin: origin, path: path, query: query, local: local };
 }
 function manifestUrl(value) {
     const url = parseUrl(value);
@@ -243,6 +243,9 @@ function redirectUrl(url, location) {
                 : base.path.slice(0, base.path.lastIndexOf('/') + 1)) + location;
     try { return parseUrl(destination); } catch (_) { fail('invalid_redirect'); }
 }
+// Spool may ask for a redirect host by name only when it is HTTPS outside the local network: an add-on must not be
+// able to steer requests to plain HTTP or into the viewer's network.
+function consentable(destination) { return destination.origin.startsWith('https://') && !destination.local; }
 function request(host, url, options) {
     return Promise.resolve().then(() => host.http(url, options)).then(response => {
         if (!object(response) || !Number.isInteger(response.status) || response.status < 100 || response.status > 599)
@@ -264,7 +267,7 @@ function json(host, url, options, allowed, redirects, blocked) {
             if ((redirects || 0) >= 3) fail('redirect_limit');
             const destination = redirectUrl(url, response.location);
             if (!allowed.includes(destination.origin)) {
-                if (blocked) blocked(destination.origin);
+                if (blocked) blocked(destination);
                 fail('redirect_origin_not_allowed');
             }
             return json(host, destination.url, options, allowed, (redirects || 0) + 1, blocked);
@@ -548,14 +551,23 @@ export function createSource(configuration, sourceHost) {
             approvedOrigins: value.approvedOrigins, mediaOrigins: value.mediaOrigins, artworkOrigins: value.artworkOrigins,
             skipped: value.skipped };
     }
-    function block(origin) {
-        if (config.account && !config.approvedOrigins.includes(origin) && !blocked.includes(origin) && blocked.length < companionLimit)
+    // A host an add-on redirected to waits for the viewer's consent. An account's add-ons may lead to any host it
+    // consents to (its settings ask); add-ons set up by URL only to HTTPS hosts outside the local network.
+    function block(destination) {
+        const origin = destination.origin;
+        if (config.approvedOrigins.includes(origin) || !config.account && !consentable(destination)) return false;
+        if (!blocked.includes(origin)) {
+            if (blocked.length >= companionLimit) return false;
             blocked = blocked.concat(origin);
+        }
+        return true;
     }
-    function addonJson(host, addon, resource, type, id, extra, snapshot) {
+    function addonJson(host, addon, resource, type, id, extra, snapshot, waiting) {
         current(snapshot);
         const allowed = snapshot.approvedOrigins.concat(parseUrl(addon.url).origin);
-        return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed, 0, block).then(response => {
+        return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed, 0, destination => {
+            if (block(destination) && waiting) waiting(destination.origin);
+        }).then(response => {
             current(snapshot);
             return response;
         });
@@ -784,12 +796,15 @@ export function createSource(configuration, sourceHost) {
         const parts = unpack(args.itemId, 2);
         return cached(streams, key(parts), host, (network, snapshot, previous) => {
             const candidates = snapshot.addons.filter(addon => supports(addon, 'stream', parts[0], parts[1]));
-            const rows = [], errors = [];
+            const rows = [], errors = [], connections = [];
             const prior = new Map((previous || []).map(row => [row.identity, row.id]));
             const seen = new Set();
             let chain = Promise.resolve();
             candidates.forEach((addon, addonIndex) => {
-                chain = chain.then(() => addonJson(network, addon, 'stream', parts[0], parts[1], '', snapshot)).then(response => {
+                let waiting;
+                chain = chain.then(() => addonJson(network, addon, 'stream', parts[0], parts[1], '', snapshot, origin => {
+                    waiting = origin;
+                })).then(response => {
                     if (response.streams !== null && !Array.isArray(response.streams)) fail('invalid_streams');
                     (response.streams || []).forEach((stream, index) => {
                         if (!object(stream) || !Object.keys(stream).length) return;
@@ -814,15 +829,24 @@ export function createSource(configuration, sourceHost) {
                     });
                 }).catch(error => {
                     if (cancelled(error) || error.message === 'configuration_changed') throw error;
-                    errors.push(error.message);
+                    if (waiting && error.message === 'redirect_origin_not_allowed') connections.push({ name: addon.manifest.name, origin: waiting });
+                    else errors.push(error.message);
                     log(network, 'warn', 'Add-on stream request failed', { code: error.message });
                 });
             });
             return chain.then(() => {
-                if (!rows.length && errors.length) fail(errors[0]);
+                if (!rows.length && !connections.length && errors.length) fail(errors[0]);
                 log(network, 'debug', 'Loaded stream choices', { count: rows.length, failedAddons: errors.length });
                 // With nothing playable, the stream add-ons Spool could not use say why, as entries of their own.
                 if (rows.some(row => !row.disabled)) return rows;
+                // A stream add-on that answered from a host not yet allowed names it, for the picker to ask.
+                connections.forEach(entry => {
+                    const identity = key(['connection', entry.name, entry.origin]);
+                    if (seen.has(identity)) return;
+                    seen.add(identity);
+                    rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity, title: entry.name,
+                        detail: entry.origin, addon: '', kind: 'Add-on', disabled: true, reason: 'connection_required', origin: entry.origin });
+                });
                 streamNotices(snapshot, parts[0], parts[1]).forEach(notice => {
                     const identity = key(['notice', notice.name, notice.reason]);
                     if (seen.has(identity)) return;
@@ -1267,7 +1291,7 @@ export function createSource(configuration, sourceHost) {
     return {
         describe: () => ({ capabilities: capabilities() }),
         // A reconnect draft holds the saved account, which QML must not see.
-        configuration: () => draft ? { mode: 'setup' } : config.account ? summary() : { mode: 'manual',
+        configuration: () => draft ? { mode: 'setup' } : config.account ? summary() : { mode: 'manual', connections: blocked.slice(),
             configuration: { addons: config.addons, server: config.server, approvedOrigins: config.approvedOrigins } },
         validateUrls: args => {
             const setup = setupUrls(args);
@@ -1279,7 +1303,22 @@ export function createSource(configuration, sourceHost) {
             const allowed = setup.urls.map(url => parseUrl(url).origin).concat(setup.imageOrigins);
             const origins = [], addons = [], connections = [];
             let chain = Promise.resolve();
-            setup.urls.forEach(url => { chain = chain.then(() => json(host, url, undefined, allowed).then(manifest => {
+            setup.urls.forEach(url => { chain = chain.then(() => {
+                let redirected;
+                return json(host, url, undefined, allowed, 0, destination => {
+                    if (consentable(destination)) redirected = destination.origin;
+                }).catch(error => {
+                    // A manifest answered from another host is named for consent like a companion catalogue host;
+                    // saving with it allowed reads the manifest. Its path stays out: it can hold private keys.
+                    if (!redirected || error.message !== 'redirect_origin_not_allowed') throw error;
+                    if (origins.indexOf(redirected) < 0) {
+                        origins.push(redirected);
+                        connections.push({ origin: redirected, addon: parseUrl(url).origin, purpose: 'Add-on server' });
+                    }
+                    return null;
+                });
+            }).then(manifest => {
+                if (!manifest) return undefined;
                 const valid = validateManifest(manifest);
                 addons.push({ name: valid.name, resources: valid.resources.map(entry => typeof entry === 'string' ? entry : entry.name) });
                 const catalog = firstCatalog(valid);
@@ -1289,7 +1328,7 @@ export function createSource(configuration, sourceHost) {
                         connections.push({ origin: origin, addon: manifest.name, purpose: 'Companion catalogue' });
                     }
                 });
-            })); });
+            }); });
             return chain.then(() => ({ origins: origins, addons: addons, connections: connections }));
         },
         configure: (args, host) => {
@@ -1316,6 +1355,7 @@ export function createSource(configuration, sourceHost) {
                     approvedOrigins: Array.from(new Set(allowed.concat(setup.serverOrigin ? [setup.serverOrigin] : []))),
                     account: null, pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [] };
                 signin = null;
+                blocked = [];
                 reset();
                 announce();
                 return { account: 'stremio', label: 'Stremio', detail: addons.length + ' add-ons', configuration: persisted(config) };
@@ -1434,6 +1474,7 @@ export function createSource(configuration, sourceHost) {
                 sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins, mediaOrigins: config.mediaOrigins });
                 return {};
             }
+            blocked = blocked.filter(value => value !== origin);
             if (config.approvedOrigins.includes(origin)) return {};
             config.approvedOrigins = config.approvedOrigins.concat(origin);
             sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins });
@@ -1565,7 +1606,7 @@ export function createSource(configuration, sourceHost) {
             return localPage(videos, args, entry => episodeItem(entry, value, args.seriesId));
         }),
         streams: (args, host) => streamList(args, host, true).then(rows => ({ items: rows.map(row => ({ id: row.id, title: row.title,
-            detail: row.detail, addon: row.addon, kind: row.kind, disabled: row.disabled, reason: row.reason })) })),
+            detail: row.detail, addon: row.addon, kind: row.kind, disabled: row.disabled, reason: row.reason, origin: row.origin })) })),
         files: (args, host) => {
             const snapshot = config;
             return chosen(args, host).then(choice => {

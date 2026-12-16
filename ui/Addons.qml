@@ -10,6 +10,8 @@ FocusScope {
     property bool busy: false
     property string error: ""
     property var reviewOrigins: []
+    // The host whose connection the viewer declined, named in the error.
+    property string deniedOrigin: ""
     property string reviewDescription: ""
     // signIn: the default login; manual: add-on URLs; account: settings of a signed-in account.
     property string view: root.provider && root.provider.role === "settings" ? "loading" : "signIn"
@@ -65,7 +67,9 @@ FocusScope {
             "unsupported_addon_resources":
             "This add-on provides no catalogue, metadata, stream or subtitle resources Spool can use.",
             "invalid_streaming_server": "This server did not return Stremio streaming-server settings.",
-            "origin_denied": "Connection permission was not granted. Nothing was saved.",
+            "origin_denied": root.deniedOrigin ? "Spool did not connect to " + root.deniedOrigin
+                                                 + ". Nothing was saved." :
+                                                 "Connection permission was not granted. Nothing was saved.",
             "redirect_not_allowed": "Redirects are not followed. Enter the final manifest or server address.",
             "redirect_origin_not_allowed":
             "An add-on requested another server. Review discovered connections, or add its trusted origin below before saving.",
@@ -221,6 +225,7 @@ FocusScope {
     function save() {
         busy = true
         error = ""
+        deniedOrigin = ""
         const input = {
             "addons": lines(addons.text),
             "server": serverField.text.trim(),
@@ -232,7 +237,11 @@ FocusScope {
                       result.imageOrigins)
             let chain = Promise.resolve()
             origins.filter((origin, index) => origins.indexOf(origin) === index).forEach(origin => {
-                chain = chain.then(() => root.provider.allowOrigin(origin))
+                chain = chain.then(() => root.provider.allowOrigin(origin).catch(code => {
+                    if (code === "origin_denied")
+                        root.deniedOrigin = origin
+                    throw code
+                }))
             })
             return chain.then(() => {
                 images.text = input.imageOrigins.join("\n")
@@ -287,6 +296,10 @@ FocusScope {
                     serviceOrigins.push(serverField.text.match(/^https?:\/\/[^/]+/)[0])
                 images.text = result.configuration.approvedOrigins.filter(origin => serviceOrigins.indexOf(origin) < 0).join(
                             "\n")
+
+                // Hosts add-ons redirected to since setup wait here: saving asks Spool to allow them.
+                reviewOrigins = result.connections || []
+                reviewDescription = reviewOrigins.map(origin => "An add-on redirected to " + origin).join("\n")
 
                 busy = false
             }, code => {

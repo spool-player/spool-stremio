@@ -122,9 +122,12 @@ to discard its native grants. Editing trusted image/media origins also restricts
 own returned URLs. Origin approval allows any account request to that exact origin, not merely
 one file.
 Add-on GET redirects are bounded to three hops and follow only same-origin or already explicitly
-approved exact origins. Unapproved destinations are never fetched. Later destinations not found
-by the first-catalogue inspection remain denied; review the add-on's trusted extra origins in
-settings. Media preflight redirects are handled more strictly, as below.
+approved exact origins. Unapproved destinations are never fetched. An add-on set up by URL that
+answers from another HTTPS host outside the local network (some answer their manifest and streams
+with a redirect to a second deployment) names that host for consent instead: setup lists it with
+the other discovered connections, the stream picker offers to allow it and then lists the streams
+again, and settings list hosts met since setup. Plain-HTTP and local-network destinations are
+refused. Media preflight redirects are handled more strictly, as below.
 
 Media is preflighted with HEAD and redirects are rejected rather than silently authorizing a new
 host. Servers rejecting HEAD return an explicit unsupported-preflight error; select another
