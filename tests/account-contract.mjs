@@ -540,8 +540,8 @@ function manualUnchanged() {
 }
 
 
-// Spool runs four requests at once per host and refuses a fifth with request_denied. Home asks for every row
-// at once, so requests past four wait for a free slot rather than fail.
+// Spool runs four requests at once per host and refuses a fifth with request_denied. Home asks every row's latest
+// at once (as it does right after add-ons are allowed), so requests past four wait for a free slot rather than fail.
 function requestBounds() {
     const f = fixture(), http = f.host.http;
     let active = 0, peak = 0, refused = 0;
@@ -558,7 +558,7 @@ function requestBounds() {
         });
     };
     return live(f).then(source => Promise.all(source.libraries({}).items.filter(row => row.id !== libraryId)
-        .map(row => source.browse({ parentId: row.id, limit: 5 }, f.host)).concat([film, show, JSON.stringify(['movie', 'tt003'])]
+        .map(row => source.latest({ parentId: row.id, limit: 5 }, f.host)).concat([film, show, JSON.stringify(['movie', 'tt003'])]
             .map(id => source.details({ itemId: id }, f.host).catch(error => error.message))))).then(results => {
         equal(results.slice(0, 4).map(page => page.items.length > 0), [true, true, true, true], 'every Home row loads');
         equal(results.slice(4).map(value => value.item ? value.item.title : value), ['Beta Film', 'alpha Series', 'Gamma Film'],
