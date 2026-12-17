@@ -47,7 +47,7 @@ assets/            icon and anything else the screens show
   remain opaque transport names; existing `.tar.zst` releases stay valid.
 - `format: 3` is the only package schema gate. The manifest has no `api` or
   `extensions` fields; packages containing either are rejected.
-- `capabilities` is required: an array of at most 24 known names, with no
+- `capabilities` is required: an array of at most 25 known names, with no
   duplicate or non-string entries. Use `[]` when there are no optional features.
   Account availability is reported separately; see [Capabilities](#capabilities).
 
@@ -70,7 +70,7 @@ no Node or browser globals, and Qt's engine lacks some newer built-ins such as `
 
 | Limit | |
 | --- | --- |
-| Uninterrupted script | 500 ms (worker CPU time on Windows, excluding loader I/O and descheduling); exceeding it turns the module off until restarted |
+| Uninterrupted script | 500 ms of worker CPU time, socket callbacks included; I/O, descheduling and Spool's one-time TLS setup do not count. Exceeding it turns the module off until restarted |
 | Operation | settles within 15 s; eight in flight per account |
 | HTTP | four at once per operation, 1 MiB bodies, 8 MiB responses, redirects returned not followed, no cookies |
 | Sockets | `host.socket` on the source host, four per account |
@@ -108,6 +108,9 @@ separate, default-off `spool.provider.trace` category, with a `trace:` label.
 For example, `QT_LOGGING_RULES='spool.provider.debug=true;spool.provider.trace.debug=true'`
 enables both diagnostic levels; `spool.provider.info=false` disables info.
 Filters are checked for every call, so no per-provider cached enablement flags.
+`spool.provider.budget` warns when the script limit turns a module off, naming
+the operation and the CPU it spent; its debug level lists every stretch of
+script work that spent 1 ms or more, to find what is close to the limit.
 
 Spool adds the trusted provider ID and a short opaque account fingerprint, not
 account labels, usernames, server addresses or configuration. URLs, recognizable
@@ -303,6 +306,31 @@ closed contexts see an empty map. Gate optional controls with
 the native host and provider must still enforce account permissions and consent.
 Private `activate` is never callable through `request()` or `requestList()`.
 
+## Account health
+
+Tell Spool how an account is doing with `host.emit('status', {issues})` (see
+`AccountIssue` in `provider.d.ts`). Each report replaces the last; an empty list
+clears it. It needs no capability, may be sent while the account starts, and
+ends when the account stops. Spool keeps at most 4 issues, drops any issue with
+an unknown severity or action or a code outside `^[a-z][a-z0-9_]{0,47}$`, and
+drops summaries over 120 characters, detail lines over 80 (8 at most) and labels
+over 24 that span lines or contain `://`.
+
+```js
+host.emit('status', {issues: [
+    {code: 'addons_blocked', severity: 'warning', summary: '1 add-on needs a streaming server',
+     details: ['Example Add-on'], action: 'settings', actionLabel: 'Review add-ons'},
+    {code: 'addons_unused', severity: 'info', summary: "1 add-on isn't used by Spool",
+     details: ['Local Files: plays files on the other device only']},
+]});
+```
+
+Use `info` for something the viewer cannot change, so it never nags; `warning`
+for something degraded that they can fix; `error` when the account cannot be
+used. A `warning` or `error` with an action becomes the card's button and marks
+Accounts in the nav bar. Spool adds its own issues for sign-in, connection and
+failing catalogue reads, so do not repeat those.
+
 ## Testing
 
 ```
@@ -355,7 +383,7 @@ missing rows.
 
 ## Capabilities
 
-Manifest `capabilities` declares package features using these 24 names:
+Manifest `capabilities` declares package features using these 25 names:
 
 | Area | Names |
 | --- | --- |
@@ -363,6 +391,7 @@ Manifest `capabilities` declares package features using these 24 names:
 | Catalogue and queue | `artworkOwners`, `suggestions`, `itemActions`, `collectionEditing`, `playbackQueueReporting` |
 | Preferences and storage | `playbackPreferences`, `settingsStorage` |
 | Network and account | `remoteTargets`, `httpMetadata`, `originGrants`, `lanProbe`, `accountActivation` |
+| Live TV | `liveTv` |
 
 Source and operation hosts always expose the same frozen `host.capabilities`
 boolean map: declared names map to `true`, and undeclared names are absent.
@@ -389,7 +418,7 @@ describe() {
 
 Effective account support is **declared AND offered === true**. Missing or false
 flags disable that feature; omitting the map means no offers, not baseline
-defaults. Offer maps have at most 24 known keys and only boolean values.
+defaults. Offer maps have at most 25 known keys and only boolean values.
 Malformed offers are rejected fail-closed. To refresh availability, emit
 `host.emit('capabilitiesChanged', {capabilities: currentOffers})`. This replaces
 the whole account offer map, rather than merging it. Malformed events withdraw
@@ -438,6 +467,19 @@ normal server selection still calls `allowOrigin`. Cancel/Back uses
 
 ### Catalogue and queue contracts
 
+A `libraries` entry with `placement: "home"` is a Home row, not a library: Spool
+titles the row with its `title` verbatim and leaves it out of the library list,
+navigation and library pickers. The row's header opens `browse({parentId})`, and
+the viewer can hide or restore it like a library. Its cards come from `latest`
+or, when the provider has no `latest`, from the first page of
+`browse({parentId})` in the provider's order (one request, never paged further).
+A failing row keeps its last cards or drops out without affecting the rest of
+Home. Like any library, a `collectionType` of `playlists`, `livetv`, `boxsets`,
+`channels` or `folders` gets no row, so such an entry is not shown at all.
+A missing or unrecognised value is
+`"library"`, and older Spool builds ignore the field and list the entry as a
+library, so a provider can use it without a host version check.
+
 `suggestions` provides a bounded recommendation set. No effective capability means
 no suggestions section; Continue Watching is not substituted. Search remains
 a bounded top-N query with progressive account delivery.
@@ -468,6 +510,22 @@ numeric `{index}` substitution, and decodes previews through the dedicated
 native loader. Authenticated previews bypass URL-only disk caching and cookies,
 reject foreign-origin redirects, and keep cached data isolated by session.
 
+### Live TV
+
+`liveTv` adds `channels`, `guide`, `onNow` and `guideRange`. Offer it only while the
+signed-in user can watch live TV on the server. Channels are `TvChannel` items with
+`channelNumber` and, when known, the `airing` programme. Programmes are `TvProgram`
+items (or compact `Programme` cells from `guide`) carrying `channelId`, `startMs` and
+`endMs` in UTC milliseconds. Spool pages the guide itself: at most 100 channels and 24
+hours per `guide` call, never the whole lineup or horizon.
+
+Spool plays a channel with `resolve({itemId: <channel>})`, and an airing programme by
+resolving its channel. Return `live: true` for the unending stream. Spool then shows
+no duration, sends no `progress` or `played` and marks nothing watched, but still
+sends `report` start, progress and stop. Close any server-side stream or tuner on
+stop, because Spool zaps by stopping one channel before resolving the next. A
+manifest declaring `liveTv` is refused by hosts that predate it.
+
 ### Native preferences and application data
 
 `playbackPreferences` exposes the service's own audio/subtitle defaults.
@@ -481,6 +539,9 @@ UUID, not filesystem or service paths. Values include JSON null; `found:false`
 alone means absence. Documents are bounded to 64 KiB of compact UTF-8 JSON and
 depth 16, or the provider's smaller advertised limit. Malformed, oversized or
 inaccessible documents are errors, never empty documents to overwrite.
+`dataInfo.maxDocuments` declares how many such documents one account may keep
+(at most 64; omitted means 1). Spool keeps settings, chain definitions and
+per-device data in separate documents and syncs only what fits the budget.
 
 `dataInfo.conditionalWrites` describes actual server guarantees. With CAS,
 `expectedRevision:null` means create-if-absent and a stale revision is
