@@ -175,6 +175,7 @@ cmake -S sdk -B build/sdk -G Ninja && cmake --build build/sdk
 build/sdk/provider-contract-runner tests/contract.mjs
 QV4_FORCE_INTERPRETER=1 build/sdk/provider-contract-runner tests/contract.mjs
 node tests/network-smoke.mjs
+QT_QPA_PLATFORM=offscreen qmltestrunner -import tests/ui -input tests/ui/tst_picker.qml
 VERSION=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')
 python3 sdk/spool-provider.py build . --output "dist/spool.stremio-$VERSION.szo"
 python3 sdk/spool-provider.py validate "dist/spool.stremio-$VERSION.szo"
@@ -190,6 +191,9 @@ real file choice, finite download rejection and concurrent requests.
 The network smoke drives HTTP through a local legal-content add-on/server protocol fixture,
 consumes the negotiated bytes, and with `--live` checks Cinemeta's real manifest/catalog/meta/search.
 It is a protocol fixture, not a claim that a torrent engine or mpv was tested.
+The screen test (Qt 6.5 or later) drives the stream picker as a viewer does, against stand-ins for
+the Spool components it imports (`tests/ui/Spool`) and a scripted provider: a stream on an allowed
+host plays at once, a new host asks first, and one choice sends one answer.
 
 For native account/QML/download testing, keep the same fixture running:
 
@@ -204,7 +208,7 @@ serves deterministic wire-test bytes, not a playable video. Stop with SIGINT/SIG
 create/stats/file endpoints are protocol fixtures only, never a claim of P2P engine verification.
 
 Push a tag matching the manifest version after the final SDK pin is tested. The release workflow
-checks the pin, runs Qt JIT/interpreter contracts and local HTTP smoke, validates the reproducible
+checks the pin, runs Qt JIT/interpreter contracts, local HTTP smoke and the screen test, validates the reproducible
 archive and publishes the archive plus its real `spool-provider.json` feed. Curated entries must
 use the published asset URL, exact archive size and SHA-256, never placeholders.
 
