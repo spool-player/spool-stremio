@@ -1376,14 +1376,22 @@ export function createSource(configuration, sourceHost) {
                 return found;
             });
     }
+    // Which request of a library write failed, for its warning: read, lookup or write. Never anything from the request.
+    function step(name) {
+        return error => {
+            if (error && typeof error === 'object' && !error.step) error.step = name;
+            throw error;
+        };
+    }
     // One write at a time per library entry, each a full item as datastorePut replaces it.
     function writeLibrary(itemId, host, create, change) {
         const session = config.account;
         if (!session) fail('unsupported_capability');
         const target = libraryTarget(itemId);
         const previous = writes.get(target.id) || Promise.resolve();
-        const next = previous.then(() => undefined, () => undefined).then(() => serverRecord(target, host, session)).then(found => {
-            return found || (create ? freshRecord(target, host) : undefined);
+        const next = previous.then(() => undefined, () => undefined).then(() => serverRecord(target, host, session)
+            .catch(step('read'))).then(found => {
+            return found || (create ? freshRecord(target, host).catch(step('lookup')) : undefined);
         }).then(record => {
             if (!record || config.account !== session) return undefined;
             const updated = JSON.parse(JSON.stringify(record));
@@ -1394,7 +1402,7 @@ export function createSource(configuration, sourceHost) {
                 .then(() => {
                     if (library.account === session && library.items) library.items.set(updated._id, updated);
                     return updated;
-                });
+                }, step('write'));
         });
         writes.set(target.id, next);
         const settle = () => { if (writes.get(target.id) === next) writes.delete(target.id); };
@@ -1412,6 +1420,15 @@ export function createSource(configuration, sourceHost) {
         state.timeWatched = 0;
         state.flaggedWatched = 0;
         return true;
+    }
+    // Spool reports progress every few seconds; Stremio needs far fewer writes. Playing writes at most once a minute.
+    // A pause saves its place (to the second) at once, then nothing while that place is saved; a failed or unfinished
+    // write of it is tried again once a minute, so a paused app in the background does not retry every report.
+    function progressDue(last, position, paused, now) {
+        if (!last) return true;
+        if (paused && Math.abs(position - last.position) >= 1000) return true;
+        if (paused && last.saved) return false;
+        return now - last.at >= progressWriteMs;
     }
     // Mirrors stremio-core's player bookkeeping; credits (last 10%) clear the position on stop.
     function playback(record, state, target, position, elapsed, stop) {
@@ -1688,16 +1705,20 @@ export function createSource(configuration, sourceHost) {
             if (!['start', 'progress', 'stop'].includes(args.event)) fail('invalid_report');
             const target = libraryTarget(args.itemId), position = positionMs(args.positionTicks);
             const now = Date.now(), last = reports.get(target.id);
-            // Spool reports every few seconds; Stremio needs far fewer writes.
-            if (args.event === 'progress' && last && now - last < progressWriteMs) return {};
-            const elapsed = last ? now - last + 5000 : 0;
+            if (args.event === 'progress' && !progressDue(last, position, args.paused === true, now)) return {};
+            const elapsed = last ? now - last.at + 5000 : 0;
+            // The last write attempted for this title: when, which position, and whether it was saved.
+            const attempt = { at: now, position: position, saved: false };
             reports.delete(target.id);
-            if (args.event !== 'stop') reports.set(target.id, now);
+            if (args.event !== 'stop') reports.set(target.id, attempt);
             if (reports.size > 64) reports.delete(reports.keys().next().value);
             return writeLibrary(args.itemId, host, true, (record, state) => playback(record, state, target, position, elapsed,
-                args.event === 'stop')).then(() => ({}), error => {
+                args.event === 'stop')).then(() => {
+                attempt.saved = true;
+                return {};
+            }, error => {
                 if (error.message === 'http_401' || cancelled(error)) throw error;
-                log(host, 'warn', 'Stremio progress write failed', { code: error.message });
+                log(host, 'warn', 'Stremio progress write failed', defined({ code: error.message }, { step: error.step }));
                 return {};
             });
         },
