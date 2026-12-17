@@ -16,6 +16,8 @@ FocusScope {
     property bool destinationApproved: false
     // A stream add-on answered from a host not yet allowed: allowing it lists the streams again.
     property string connectionAddon: ""
+    // Hosts the picker asked for unprompted: each is offered once, and again only when its row is chosen.
+    property var asked: []
 
     function message(code) {
         const messages = {
@@ -26,8 +28,6 @@ FocusScope {
             "nothing_to_play": "Your stream add-ons found nothing to play for this title.",
             "no_stream_addons":
             "None of your add-ons provides streams for this title. Install a stream add-on in Stremio, then try again.",
-            "addon_permission_required":
-            "Waiting for permission to connect. Allow it in this account's settings, then try again.",
             "connection_required": "Lists its streams from this host. Select it to allow the connection.",
             "local_files": "Not used: Local Files works only inside the Stremio app.",
             "legacy_addon": "Not used: this add-on uses Stremio's old add-on protocol, which Spool does not support.",
@@ -95,8 +95,19 @@ FocusScope {
             InputKeys.focus(confirmButton)
             return
         }
-        provider.requestList(stage === "torrent" ? "files" : "streams", args()).then(() => {
+        provider.requestList(stage === "torrent" ? "files" : "streams", args()).then(result => {
             busy = false
+            // Nothing plays until an add-on's host is allowed: ask for it right here.
+            const connect = stage === "stream" && result ? result.connect : null
+            if (connect && connect.origin && asked.indexOf(connect.origin) < 0) {
+                asked = asked.concat(connect.origin)
+                connectionAddon = connect.name || ""
+                destination = connect.origin
+                destinationApproved = false
+                stage = "consent"
+                InputKeys.focus(confirmButton)
+                return
+            }
             InputKeys.focus(list)
         }, code => {
             busy = false

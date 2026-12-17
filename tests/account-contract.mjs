@@ -540,6 +540,65 @@ function manualUnchanged() {
 }
 
 
+// Spool runs four requests at once per host and refuses a fifth with request_denied. Home asks every row's latest
+// at once (as it does right after add-ons are allowed), so requests past four wait for a free slot rather than fail.
+function requestBounds() {
+    const f = fixture(), http = f.host.http;
+    let active = 0, peak = 0, refused = 0;
+    f.host.http = (url, request) => {
+        if (url.startsWith(api)) return http(url, request);
+        if (active >= 4) {
+            ++refused;
+            return Promise.reject(new Error('request_denied'));
+        }
+        peak = Math.max(peak, ++active);
+        return ticks(5).then(() => http(url, request)).then(response => {
+            --active;
+            return response;
+        });
+    };
+    return live(f).then(source => Promise.all(source.libraries({}).items.filter(row => row.id !== libraryId)
+        .map(row => source.latest({ parentId: row.id, limit: 5 }, f.host)).concat([film, show, JSON.stringify(['movie', 'tt003'])]
+            .map(id => source.details({ itemId: id }, f.host).catch(error => error.message))))).then(results => {
+        equal(results.slice(0, 4).map(page => page.items.length > 0), [true, true, true, true], 'every Home row loads');
+        equal(results.slice(4).map(value => value.item ? value.item.title : value), ['Beta Film', 'alpha Series', 'Gamma Film'],
+            'and every title');
+        equal([peak, refused], [4, 0], 'requests past four wait for a free slot, so none is refused');
+    });
+}
+
+// A host the account counts as granted that Spool refuses has no grant on this device. Its add-on waits for consent
+// once, where settings and the stream picker ask for it, rather than failing on every launch.
+function deniedHost() {
+    const f = fixture(), http = f.host.http, hits = [];
+    f.host.http = (url, request) => {
+        if (!url.startsWith(catalogues)) return http(url, request);
+        hits.push(url);
+        return Promise.reject(new Error('request_denied'));
+    };
+    let saved;
+    return live(f).then(source => {
+        const row = source.libraries({}).items.find(entry => entry.title === 'New Shows').id;
+        return rejects(() => source.browse({ parentId: row, limit: 5 }, f.host), 'request_denied').then(flush).then(() => {
+            saved = f.events.filter(event => event.type === 'configuration').pop().payload;
+            equal([saved.addons.map(addon => addon.manifest.name), saved.pendingAddons.map(addon => addon.manifest.name),
+                saved.approvedOrigins.includes(catalogues)], [['Cinemeta', 'Streams'], ['Keyed'], false], 'its add-on waits for consent again');
+            equal(source.configuration().pending, [{ name: 'Keyed', origin: catalogues }], 'the account screen offers to allow it');
+            equal(f.logs.filter(entry => entry.message === 'Stremio add-on host needs permission').map(entry => entry.fields),
+                [{ addon: 'Keyed', code: 'request_denied', addons: 1 }], 'logged once by name');
+            check(!source.libraries({}).items.some(entry => entry.title === 'New Shows'), 'its rows wait too');
+        });
+    }).then(() => {
+        const next = createSource(saved, f.host);
+        return flush().then(() => {
+            check(!next.libraries({}).items.some(entry => entry.title === 'New Shows'), 'the next launch keeps it waiting');
+            equal(hits.length, 1, 'and does not ask the refused host again');
+            next.approveOrigin({ origin: catalogues, purpose: 'connection' });
+            check(next.libraries({}).items.some(entry => entry.title === 'New Shows'), 'allowing it brings its rows back');
+        });
+    });
+}
+
 // The real ecosystem: official add-ons and popular public ones, as their manifests are published.
 function realCollection() {
     const f = fixture();
@@ -755,8 +814,17 @@ function streamFeedback() {
         .then(() => account(defaults, ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']))
         .then(source => rejects(() => source.streams({ itemId: film }, f.host), 'no_stream_addons'))
         .then(() => account(defaults.concat(copy(real.torrentio)), ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']))
-        .then(source => source.streams({ itemId: film }, f.host)).then(result => {
-            equal(rows(result), [['Torrentio', 'Add-on', true, 'addon_permission_required']], 'a stream add-on awaiting permission says so');
+        .then(source => source.streams({ itemId: film }, f.host).then(result => {
+            equal([rows(result), result.connect], [[['Torrentio', 'Add-on', true, 'connection_required']],
+                { name: 'Torrentio', origin: 'https://torrentio.strem.fun' }], 'a stream add-on awaiting permission is asked for right there');
+            source.approveOrigin({ origin: 'https://torrentio.strem.fun', purpose: 'connection' });
+            const saved = f.events.filter(event => event.type === 'configuration').pop().payload;
+            equal([saved.addons.map(addon => addon.manifest.name), saved.pendingAddons, saved.approvedOrigins.includes('https://torrentio.strem.fun')],
+                [['Cinemeta', 'OpenSubtitles v3', 'Torrentio'], [], true], 'allowing its host uses the add-on at once');
+            found = [{ name: 'Torrentio\n1080p', url: 'https://torrentio.strem.fun/resolve/film.mkv' }];
+            return source.streams({ itemId: film }, f.host);
+        })).then(result => {
+            equal([rows(result), result.connect], [[['Torrentio\n1080p', 'HTTP', false, '']], undefined], 'and the picker lists its streams');
             const plain = copy(real.watchhub);
             plain.transportUrl = 'http://watchhub.example/manifest.json';
             return account(defaults.concat(plain), ['https://v3-cinemeta.strem.io', 'https://opensubtitles-v3.strem.io']);
@@ -906,8 +974,8 @@ function libraryInParts() {
 }
 
 export function runAccountContract() {
-    return sequence([signIn, inspectionBounds, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
-        accountServer, manualUnchanged, realCollection, installedConfiguration, storedCollection, debridStreams, mediaDomainGrants, streamFeedback, playableItems,
-        homeRowsAndLibrary, libraryInParts],
+    return sequence([signIn, inspectionBounds, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer,
+        consentAndArtwork, accountServer, manualUnchanged, realCollection, installedConfiguration, storedCollection, debridStreams,
+        mediaDomainGrants, requestBounds, deniedHost, streamFeedback, playableItems, homeRowsAndLibrary, libraryInParts],
         run => run());
 }
