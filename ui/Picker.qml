@@ -13,7 +13,8 @@ FocusScope {
     property bool busy: false
     property string error: ""
     property string destination: provider ? provider.arguments.origin || "" : ""
-    property bool destinationApproved: false
+    // A stream or file was chosen and its answer is being prepared, so the helper line says Loading….
+    property bool choosing: false
     // A stream add-on answered from a host not yet allowed: allowing it lists the streams again.
     property string connectionAddon: ""
     // Hosts the picker asked for unprompted: each is offered once, and again only when its row is chosen.
@@ -103,7 +104,6 @@ FocusScope {
                 asked = asked.concat(connect.origin)
                 connectionAddon = connect.name || ""
                 destination = connect.origin
-                destinationApproved = false
                 stage = "consent"
                 InputKeys.focus(confirmButton)
                 return
@@ -116,15 +116,22 @@ FocusScope {
     }
     function prepare() {
         busy = true
+        choosing = true
         error = ""
         provider.request("prepare", args()).then(result => {
-            busy = false
             destination = result.origin
-            destinationApproved = result.approved
+            // A host the viewer has already allowed plays at once; the picker stays busy until it closes.
+            if (result.approved) {
+                provider.complete(args())
+                return
+            }
+            busy = false
+            choosing = false
             stage = "consent"
             InputKeys.focus(confirmButton)
         }, code => {
             busy = false
+            choosing = false
             error = message(code)
         })
     }
@@ -133,7 +140,6 @@ FocusScope {
             error = ""
             connectionAddon = record.title
             destination = record.origin
-            destinationApproved = false
             stage = "consent"
             InputKeys.focus(confirmButton)
             return
@@ -195,11 +201,7 @@ FocusScope {
         }
         busy = true
         error = ""
-        const grant = destinationApproved ? Promise.resolve() : allowMedia()
-        grant.then(() => {
-            busy = false
-            provider.complete(args())
-        }, code => {
+        allowMedia().then(() => provider.complete(args()), code => {
             busy = false
             error = message(code)
         })
@@ -255,7 +257,8 @@ FocusScope {
         }
         SecondaryText {
             Layout.fillWidth: true
-            text: root.busy ? (root.stage === "torrent" ? "Fetching the file list from your server…" : "Loading…") :
+            text: root.busy ? (root.choosing || root.stage !== "torrent" ? "Loading…" :
+                                                                           "Fetching the file list from your server…") :
                               root.error || (root.stage === "torrent"
                                              ? "Choose the actual video file. The add-on's recommended file is marked." :
                                                root.stage === "consent" ? (root.connectionAddon ? root.connectionAddon
@@ -335,11 +338,8 @@ FocusScope {
             ActionButton {
                 id: confirmButton
                 text: root.connectionAddon ? "Allow and list streams" : root.provider
-                                             && root.provider.arguments.download ? (root.destinationApproved
-                                                                                    ? "Download original" :
-                                                                                      "Allow and download original") : (
-                                                                                       root.destinationApproved
-                                                                                       ? "Play" : "Allow and play")
+                                             && root.provider.arguments.download ? "Allow and download original" :
+                                                                                   "Allow and play"
                 visible: root.stage === "consent"
                 enabled: !root.busy
                 onClicked: root.finish()
