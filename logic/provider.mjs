@@ -314,14 +314,41 @@ function consentable(destination) {
     }
     return host.indexOf('.') > 0 && !/(^|\.)(local|localhost|localdomain|internal|intranet|lan|home|corp|private|home\.arpa)$/.test(host);
 }
+// Spool runs four HTTP requests at once per host object (the source host, or one operation's) and refuses a
+// fifth with request_denied. Home asks for every row at once, so requests past four wait for a free slot.
+// A host is kept only while it has requests (a WeakMap crashes Qt 6.12's engine here).
+const httpSlots = 4;
+const httpQueues = new Map();
+function slot(host, run) {
+    let queue = httpQueues.get(host);
+    if (!queue) {
+        queue = { active: 0, waiting: [] };
+        httpQueues.set(host, queue);
+    }
+    return new Promise((resolve, reject) => {
+        function start() {
+            queue.active += 1;
+            Promise.resolve().then(run).then(resolve, reject).then(() => {
+                queue.active -= 1;
+                if (queue.waiting.length) queue.waiting.shift()();
+                else if (!queue.active) httpQueues.delete(host);
+            });
+        }
+        if (queue.active < httpSlots) start();
+        else queue.waiting.push(start);
+    });
+}
 function request(host, url, options) {
-    return Promise.resolve().then(() => host.http(url, options)).then(response => {
+    return slot(host, () => host.http(url, options)).then(response => {
         if (!object(response) || !Number.isInteger(response.status) || response.status < 100 || response.status > 599)
             fail('invalid_response');
         return response;
     }, error => {
         const code = typeof error === 'string' ? error : error && error.message;
-        fail(hostErrors.has(code) || typeof code === 'string' && /^http_[45][0-9]{2}$/.test(code) ? code : 'network_error');
+        const failure = new Error(hostErrors.has(code) || typeof code === 'string' && /^http_[45][0-9]{2}$/.test(code) ? code : 'network_error');
+        // Within the four-request bound, a refusal means this device has no grant for the host.
+        if (failure.message === 'request_denied') try { failure.origin = parseUrl(url).origin; } catch (_) { }
+        throw failure;
     });
 }
 function isRedirect(status) { return [301, 302, 303, 307, 308].includes(status); }
@@ -652,7 +679,23 @@ export function createSource(configuration, sourceHost) {
         }).then(response => {
             current(snapshot);
             return response;
+        }, error => {
+            if (error.message === 'request_denied' && error.origin && config === snapshot) regrant(error.origin);
+            throw error;
         });
+    }
+    // Spool refused a host this account counts as granted: the grant is not on this device. Its add-ons wait for
+    // consent again, once, where settings and the stream picker ask for it, instead of failing on every launch.
+    function regrant(origin) {
+        if (!config.account || !config.approvedOrigins.includes(origin)) return;
+        const moved = config.addons.filter(addon => addonOrigin(addon) === origin);
+        config = Object.assign({}, config, { approvedOrigins: config.approvedOrigins.filter(value => value !== origin),
+            addons: config.addons.filter(addon => moved.indexOf(addon) < 0), pendingAddons: config.pendingAddons.concat(moved) });
+        if (!moved.length) block(parseUrl(origin));
+        reset();
+        announce();
+        log(sourceHost, 'info', 'Stremio add-on host needs permission', moved.length
+            ? { addon: moved[0].manifest.name, code: 'request_denied', addons: moved.length } : { code: 'request_denied' });
     }
     function cached(cache, id, host, load, refresh, maxAge) {
         const previous = cache.get(id);
@@ -927,8 +970,19 @@ export function createSource(configuration, sourceHost) {
                 });
             });
             return chain.then(() => {
-                if (!rows.length && !connections.length && errors.length) fail(errors[0]);
+                // A stream add-on for this title whose host this device has not granted is listed for the picker to
+                // ask right there, whatever else plays: allowing it lists its streams.
+                const waiting = snapshot.pendingAddons.filter(addon => supports(addon, 'stream', parts[0], parts[1]))
+                    .map(addon => ({ name: addon.manifest.name, origin: addonOrigin(addon) }));
+                if (!rows.length && !connections.length && !waiting.length && errors.length) fail(errors[0]);
                 log(network, 'debug', 'Loaded stream choices', { count: rows.length, failedAddons: errors.length });
+                waiting.forEach(entry => {
+                    const identity = key(['connection', entry.name, entry.origin]);
+                    if (seen.has(identity)) return;
+                    seen.add(identity);
+                    rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity, title: entry.name,
+                        detail: entry.origin, addon: '', kind: 'Add-on', disabled: true, reason: 'connection_required', origin: entry.origin });
+                });
                 // With nothing playable, the stream add-ons Spool could not use say why, as entries of their own.
                 if (rows.some(row => !row.disabled)) return rows;
                 // A stream add-on that answered from a host not yet allowed names it, for the picker to ask.
@@ -939,7 +993,7 @@ export function createSource(configuration, sourceHost) {
                     rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity, title: entry.name,
                         detail: entry.origin, addon: '', kind: 'Add-on', disabled: true, reason: 'connection_required', origin: entry.origin });
                 });
-                streamNotices(snapshot, parts[0], parts[1]).forEach(notice => {
+                streamNotices(snapshot).forEach(notice => {
                     const identity = key(['notice', notice.name, notice.reason]);
                     if (seen.has(identity)) return;
                     seen.add(identity);
@@ -956,11 +1010,9 @@ export function createSource(configuration, sourceHost) {
     }
     // Stream add-ons of the account that Spool skipped or that wait for a connection grant. Local Files is
     // in every account and never usable here, so it would only hide that no stream add-on is installed.
-    function streamNotices(snapshot, type, id) {
-        return snapshot.pendingAddons.filter(addon => supports(addon, 'stream', type, id))
-            .map(addon => ({ name: addon.manifest.name, reason: 'addon_permission_required' }))
-            .concat(snapshot.skipped.filter(entry => entry.streams && entry.reason !== 'local_files')
-                .map(entry => ({ name: entry.name, reason: entry.reason })));
+    function streamNotices(snapshot) {
+        return snapshot.skipped.filter(entry => entry.streams && entry.reason !== 'local_files')
+            .map(entry => ({ name: entry.name, reason: entry.reason }));
     }
     function chosen(args, host) {
         return streamList(args, host).then(rows => {
@@ -1551,9 +1603,18 @@ export function createSource(configuration, sourceHost) {
         approveOrigin: args => {
             const origin = originUrl(args.origin);
             if (config.account && args.purpose === 'connection') {
-                // Granted by the host for a pending add-on or a catalogue host one was redirected to.
-                if (!config.pendingAddons.some(addon => addonOrigin(addon) === origin) && !blocked.includes(origin)) fail('invalid_origin');
+                // Granted by the host for a pending add-on or a catalogue host one was redirected to. A pending add-on
+                // on that host is used at once: the stream picker lists its streams again right after.
+                const ready = config.pendingAddons.filter(addon => addonOrigin(addon) === origin);
+                if (!ready.length && !blocked.includes(origin)) fail('invalid_origin');
                 blocked = blocked.filter(value => value !== origin);
+                if (ready.length) {
+                    config = Object.assign({}, config, { approvedOrigins: unique(config.approvedOrigins.concat(origin)),
+                        addons: config.addons.concat(ready), pendingAddons: config.pendingAddons.filter(addon => ready.indexOf(addon) < 0) });
+                    reset();
+                    announce();
+                    return {};
+                }
                 if (config.approvedOrigins.includes(origin)) return {};
                 config.approvedOrigins = config.approvedOrigins.concat(origin);
                 sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins });
@@ -1701,8 +1762,14 @@ export function createSource(configuration, sourceHost) {
             const videos = episodesOf(value).filter(entry => !season || episodeNumber(entry.season) === Number(season[1]));
             return localPage(videos, args, entry => episodeItem(entry, value, args.seriesId));
         }),
-        streams: (args, host) => streamList(args, host, true).then(rows => ({ items: rows.map(row => ({ id: row.id, title: row.title,
-            detail: row.detail, addon: row.addon, kind: row.kind, disabled: row.disabled, reason: row.reason, origin: row.origin })) })),
+        // With nothing playable, connect names the first add-on host to allow, for the picker to ask at once.
+        streams: (args, host) => streamList(args, host, true).then(rows => {
+            const result = { items: rows.map(row => ({ id: row.id, title: row.title, detail: row.detail, addon: row.addon, kind: row.kind,
+                disabled: row.disabled, reason: row.reason, origin: row.origin })) };
+            const ask = !rows.some(row => !row.disabled) && rows.find(row => row.reason === 'connection_required' && row.origin);
+            if (ask) result.connect = { name: ask.title, origin: ask.origin };
+            return result;
+        }),
         files: (args, host) => {
             const snapshot = config;
             return chosen(args, host).then(choice => {

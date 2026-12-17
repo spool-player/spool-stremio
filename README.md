@@ -38,7 +38,11 @@ it), titled by catalogue and type, such as "Popular movies", with the add-on's n
 when two rows would read alike. Continue Watching, progress, played and favourite (library
 membership) write back to the account, each from the entry as Stremio holds it at that moment.
 Played on an episode is recorded only for the series' current episode: Stremio's per-episode watched marks are not written. The add-on list refreshes when the account starts and when its settings open; add-ons on
-a host the account has not granted wait there for Spool's consent prompt, one per host. Artwork
+a host the account has not granted wait for Spool's consent prompt, one per host: the account's settings
+allow them all in one step, and the stream picker asks for one a title needs right there, then lists its
+streams. A host the account counts as granted that Spool refuses (no grant on this device) puts its add-ons
+back in that wait once, instead of failing on every launch. Requests wait for a free slot past Spool's four
+at once, so Home rows load together. Artwork
 hosts used by the account's add-ons are approved automatically, up to 16. Selecting a stream still
 asks before connecting to a new media host, even an add-on's own host. Where Spool grants a media host with its
 registrable domain, one consent covers every HTTPS server under that domain on the default port, such as every
@@ -47,7 +51,7 @@ Suffix List and grants IP addresses, plain HTTP and hosts directly under a publi
 host at a time, as do older Spool versions for every host. A stream address that redirects (debrid links) is followed for up to three hops: each new host on the way asks the same
 consent, the stream's `Authorization` and `Cookie` headers stay with its own host, and playback and
 downloads use the final address. When nothing can play, the stream list shows the account's
-stream add-ons that are skipped or waiting for permission, and says whether no stream add-on is
+stream add-ons that are skipped, and says whether no stream add-on is
 installed or the installed ones found nothing; torrents without a streaming server stay listed,
 disabled. Titles that no stream add-on can serve are marked as lookups (`playable: false`), so
 search prefers a playable copy from another source; a stream add-on waiting for permission still
