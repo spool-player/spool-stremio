@@ -631,62 +631,109 @@ function storedCollection() {
     });
 }
 
-// Torrentio RD lists Real-Debrid links as URLs on its own host that carry the debrid key and redirect to a
-// Real-Debrid download host. Each host asks for consent by origin; the keyed address is never logged or shown.
-function debridStreams() {
+// Torrentio RD, as the account stores it, listing a Real-Debrid link: a URL on torrentio.strem.fun that carries
+// the debrid key and redirects to the download server in d.server.
+function debridAccount() {
     const f = fixture(), http = f.host.http;
-    const torrentio = 'https://torrentio.strem.fun', download = 'https://41.download.real-debrid.com';
-    const resolver = torrentio + '/resolve/realdebrid/fixture-key/' + '0123456789abcdef'.repeat(2) + '01234567/null/0/Legal.Test.Film.2160p.mkv';
-    const final = download + '/d/FIXTURE0LINK/Legal.Test.Film.2160p.mkv';
-    const heads = [];
+    const d = { f: f, torrentio: 'https://torrentio.strem.fun', server: 'https://41.download.real-debrid.com', heads: [] };
+    d.resolver = d.torrentio + '/resolve/realdebrid/fixture-key/' + '0123456789abcdef'.repeat(2) + '01234567/null/0/Legal.Test.Film.2160p.mkv';
+    d.final = () => d.server + '/d/FIXTURE0LINK/Legal.Test.Film.2160p.mkv';
     f.host.http = (url, request) => {
-        if (url === torrentio + '/realdebrid=fixture-key/stream/movie/tt001.json') return Promise.resolve(reply({ streams: [
-            { name: '[RD+] Torrentio\n4k', title: 'Legal.Test.Film.2160p.mkv\n💾 6.91 GB ⚙️ Fixture', url: resolver,
+        if (url === d.torrentio + '/realdebrid=fixture-key/stream/movie/tt001.json') return Promise.resolve(reply({ streams: [
+            { name: '[RD+] Torrentio\n4k', title: 'Legal.Test.Film.2160p.mkv\n💾 6.91 GB ⚙️ Fixture', url: d.resolver,
                 behaviorHints: { bingeGroup: 'torrentio|4k', filename: 'Legal.Test.Film.2160p.mkv' } }] }));
         if (request && request.method === 'HEAD') {
-            heads.push(/^https:\/\/[^/]+/.exec(url)[0]);
-            if (url === resolver) return Promise.resolve({ status: 302, body: '', location: final });
-            if (url === final) return Promise.resolve({ status: 200, body: '', headers: { 'content-type': 'video/x-matroska',
+            d.heads.push(/^https:\/\/[^/]+/.exec(url)[0]);
+            if (url === d.resolver) return Promise.resolve({ status: 302, body: '', location: d.final() });
+            if (url === d.final()) return Promise.resolve({ status: 200, body: '', headers: { 'content-type': 'video/x-matroska',
                 'content-length': '7419789312' } });
         }
         return http(url, request);
     };
     f.collection = [copy(real.stored.cinemeta), copy(real.stored.torrentioDebrid)];
-    const source = createSource(Object.assign(copy(signedIn), { addons: [], skipped: [], approvedOrigins: ['https://v3-cinemeta.strem.io', torrentio] }),
-        f.host);
-    const shown = [];
-    let id;
-    return flush().then(() => source.refreshAccount({}, f.host)).then(() => source.streams({ itemId: film }, f.host)).then(result => {
+    d.open = grants => {
+        const source = createSource(Object.assign(copy(signedIn), { addons: [], skipped: [], mediaOrigins: grants || [],
+            approvedOrigins: ['https://v3-cinemeta.strem.io', d.torrentio] }), f.host);
+        return flush().then(() => source.refreshAccount({}, f.host)).then(() => source.streams({ itemId: film }, f.host)).then(result => {
+            d.source = source;
+            d.id = result.items[0].id;
+            d.play = () => source.resolve({ itemId: film, stream: d.id }, f.host);
+            return result;
+        });
+    };
+    return d;
+}
+
+// The debrid link is an HTTP stream. Consent names each host by origin (the keyed resolver URL is never logged
+// or shown), and playback and downloads get the final download address.
+function debridStreams() {
+    const d = debridAccount(), f = d.f, shown = [];
+    return d.open().then(result => {
         shown.push(result);
         equal(result.items.map(row => [row.title, row.detail, row.addon, row.kind, row.disabled, row.reason]), [['[RD+] Torrentio\n4k',
             'Legal.Test.Film.2160p.mkv\n💾 6.91 GB ⚙️ Fixture', 'Torrentio RD', 'HTTP', false, '']], 'the debrid link is an HTTP stream');
-        id = result.items[0].id;
-        return source.prepare({ itemId: film, stream: id }, f.host);
+        return d.source.prepare({ itemId: film, stream: d.id }, f.host);
     }).then(result => {
         shown.push(result);
-        equal(result, { origin: torrentio, approved: false, container: 'mkv' }, 'the resolver host is a media host still to approve');
-        return source.resolve({ itemId: film, stream: id }, f.host);
+        equal(result, { origin: d.torrentio, approved: false, container: 'mkv' }, 'the resolver host is a media host still to approve');
+        return d.play();
     }).then(result => {
         shown.push(result);
-        equal([result.pick.kind, result.pick.origin], ['consent', torrentio], 'consent names the resolver host first');
-        equal(heads, [], 'nothing is contacted before consent');
-        source.approveOrigin({ origin: torrentio });
-        return source.resolve({ itemId: film, stream: id }, f.host);
+        equal([result.pick.kind, result.pick.origin], ['consent', d.torrentio], 'consent names the resolver host first');
+        equal(d.heads, [], 'nothing is contacted before consent');
+        d.source.approveOrigin({ origin: d.torrentio });
+        return d.play();
     }).then(result => {
         shown.push(result);
-        equal([result.pick.kind, result.pick.origin], ['consent', download], 'then the Real-Debrid download host it redirects to');
-        equal(heads, [torrentio], 'the download host is not contacted before its consent');
-        source.approveOrigin({ origin: download });
-        return source.resolve({ itemId: film, stream: id }, f.host);
+        equal([result.pick.kind, result.pick.origin], ['consent', d.server], 'then the Real-Debrid download server it redirects to');
+        equal(d.heads, [d.torrentio], 'the download server is not contacted before its consent');
+        d.source.approveOrigin({ origin: d.server });
+        return d.play();
     }).then(result => {
-        equal([result.url, result.container, result.delivery], [final, 'mkv', { sizeBytes: 7419789312 }],
+        equal([result.url, result.container, result.delivery], [d.final(), 'mkv', { sizeBytes: 7419789312 }],
             'playback gets the final download address, never the keyed resolver');
-        return source.download({ itemId: film, stream: id, mode: 'original' }, f.host);
+        return d.source.download({ itemId: film, stream: d.id, mode: 'original' }, f.host);
     }).then(result => {
-        equal([result.url, result.size], [final, 7419789312], 'and so does a download');
-        shown.push(source.configuration());
+        equal([result.url, result.size], [d.final(), 7419789312], 'and so does a download');
+        shown.push(d.source.configuration());
         const visible = JSON.stringify(shown) + JSON.stringify(f.logs);
         ['fixture-key', '/resolve/'].forEach(secret => check(visible.indexOf(secret) < 0, 'the keyed resolver address is never logged or shown'));
+    });
+}
+
+// Spool grants a media host with its registrable domain where it can: allowOrigin(url, {domain: true}) answers
+// {domain}, which the picker passes on. One consent then covers every download server under it. An older Spool
+// answers nothing and grants the exact origin, so each server asks.
+function mediaDomainGrants() {
+    const d = debridAccount(), f = d.f;
+    const granted = () => f.events.filter(event => event.type === 'configuration').pop().payload.mediaOrigins;
+    const asked = result => result.pick ? ['consent', result.pick.origin] : ['play', result.url];
+    return d.open([d.torrentio, d.server]).then(() => d.play()).then(result => {
+        equal(asked(result), ['play', d.final()], 'an exactly granted server plays');
+        d.server = 'https://52.download.real-debrid.com';
+        return d.play();
+    }).then(result => {
+        equal(asked(result), ['consent', d.server], 'with exact grants another download server asks again');
+        d.source.approveOrigin({ origin: d.server, domain: 'Real-Debrid.com' });
+        equal(granted(), [d.torrentio, 'https://41.download.real-debrid.com', 'real-debrid.com'], 'the domain Spool granted is kept');
+        d.server = 'https://77.download.real-debrid.com';
+        return d.play();
+    }).then(result => {
+        equal(asked(result), ['play', d.final()], 'the domain covers every server under it without asking');
+        d.server = 'https://download.real-debrid.com.example.net';
+        return d.play();
+    }).then(result => {
+        equal(asked(result), ['consent', d.server], 'a host that only contains the domain is not covered');
+        d.server = 'https://41.download.real-debrid.com:8443';
+        return d.play();
+    }).then(result => {
+        equal(asked(result), ['consent', d.server], 'nor is another port');
+        d.source.approveOrigin({ origin: 'https://cdn.example', domain: 'real-debrid.com' });
+        equal(granted().pop(), 'https://cdn.example', 'a domain that does not cover the host grants only the host');
+        d.server = 'https://9.download.real-debrid.com';
+        return d.open([d.torrentio, 'real-debrid.com', 'not a grant']);
+    }).then(() => d.play()).then(result => {
+        equal(asked(result), ['play', d.final()], 'a saved domain grant still covers its servers');
     });
 }
 
@@ -860,7 +907,7 @@ function libraryInParts() {
 
 export function runAccountContract() {
     return sequence([signIn, inspectionBounds, addonBounds, refreshAndPermissions, libraryAndResume, progressWrites, writesReadServer, consentAndArtwork,
-        accountServer, manualUnchanged, realCollection, installedConfiguration, storedCollection, debridStreams, streamFeedback, playableItems,
+        accountServer, manualUnchanged, realCollection, installedConfiguration, storedCollection, debridStreams, mediaDomainGrants, streamFeedback, playableItems,
         homeRowsAndLibrary, libraryInParts],
         run => run());
 }
