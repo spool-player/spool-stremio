@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: 0BSD
+// Progress reports against a scripted api.strem.io: what a pause saves, what is never rewritten, and what a failure logs.
+import { createSource } from '../logic/provider.mjs';
+
+const api = 'https://api.strem.io/api/', authKey = 'example-session-key', addon = 'https://addon.example';
+const film = JSON.stringify(['movie', 'tt1001']), unsaved = JSON.stringify(['movie', 'tt1002']);
+const manifest = { id: 'example.addon', name: 'Example Add-on', version: '1.0.0', resources: ['meta'], types: ['movie'],
+    idPrefixes: ['tt'], catalogs: [] };
+const blank = { lastWatched: null, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0, flaggedWatched: 0,
+    duration: 0, video_id: null, watched: null, noNotif: false };
+const hints = { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false };
+
+function equal(actual, expected, message) {
+    if (JSON.stringify(actual) !== JSON.stringify(expected))
+        throw new Error('progress contract: ' + message + ': ' + JSON.stringify(actual));
+}
+function copy(value) { return JSON.parse(JSON.stringify(value)); }
+function reply(data, status) { return { status: status || 200, body: JSON.stringify(data) }; }
+function flush() {
+    let chain = Promise.resolve();
+    for (let index = 0; index < 50; ++index) chain = chain.then(() => undefined);
+    return chain;
+}
+const seconds = value => String(value * 10000000);
+
+// One signed-in account with one saved film. `failing` names the request that fails, as the host fails it.
+function fixture() {
+    const f = { now: 1800000000000, requests: [], puts: [], logs: [], failing: '', library: [
+        { _id: 'tt1001', name: 'Example Film', type: 'movie', poster: null, posterShape: 'poster', removed: false, temp: false,
+            _ctime: '2026-01-01T00:00:00Z', _mtime: '2026-01-01T00:00:00Z', behaviorHints: hints,
+            state: Object.assign({}, blank, { video_id: 'tt1001', duration: 6000000 }) }] };
+    f.host = {
+        capabilities: { originGrants: true, httpMetadata: true, userState: true, reporting: true },
+        emit: () => undefined,
+        log: (level, message, fields) => f.logs.push({ level: level, message: message, fields: copy(fields || {}) }),
+        http: (url, request) => {
+            f.requests.push(url.startsWith(api) ? url.slice(api.length) : 'meta');
+            if (url.startsWith(addon + '/meta/')) {
+                if (f.failing === 'lookup') return Promise.reject('network_error');
+                return Promise.resolve(reply({ meta: { id: 'tt1002', type: 'movie', name: 'Example Unsaved Film' } }));
+            }
+            if (!url.startsWith(api)) return Promise.resolve(reply({}, 404));
+            const method = url.slice(api.length), body = JSON.parse(request.body);
+            if (method === 'addonCollectionGet')
+                return Promise.resolve(reply({ result: { addons: [{ transportUrl: addon + '/manifest.json', manifest: manifest }] } }));
+            if (method === 'datastoreGet') {
+                if (f.failing === 'read') return Promise.reject('network_error');
+                return Promise.resolve(reply({ result: f.library.filter(entry => body.ids.includes(entry._id)) }));
+            }
+            if (method === 'datastorePut') {
+                if (f.failing === 'write') return Promise.reject('network_error');
+                const change = copy(body.changes[0]);
+                f.puts.push(change);
+                f.library = f.library.filter(entry => entry._id !== change._id).concat([change]);
+                return Promise.resolve(reply({ result: { success: true } }));
+            }
+            return Promise.resolve(reply({ error: { code: 404, message: 'unknown method' } }));
+        }
+    };
+    f.source = createSource({ account: { authKey: authKey, user: 'example-user', email: 'viewer@example.org' }, server: '',
+        pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [], approvedOrigins: [addon],
+        addons: [{ url: addon + '/manifest.json', manifest: manifest }] }, f.host);
+    // A skipped report answers at once, a write with a promise; either way the test waits for it.
+    f.report = (event, position, paused, itemId) => Promise.resolve(f.source.report(Object.assign({ event: event,
+        itemId: itemId || film, positionTicks: seconds(position) }, paused === undefined ? {} : { paused: paused }), f.host));
+    // Advances the clock, reports, and answers how many requests the report sent.
+    f.after = (wait, event, position, paused, itemId) => {
+        f.now += wait * 1000;
+        const before = f.requests.length;
+        return f.report(event, position, paused, itemId).then(() => f.requests.length - before);
+    };
+    f.saved = () => f.puts.length ? f.puts[f.puts.length - 1].state.timeOffset : undefined;
+    f.warnings = () => f.logs.filter(entry => entry.message === 'Stremio progress write failed').map(entry => entry.fields);
+    return flush().then(() => f);
+}
+
+// Runs a scenario with Date.now on the fixture's clock.
+function scenario(run) {
+    const realNow = Date.now;
+    return fixture().then(f => {
+        Date.now = () => f.now;
+        return run(f);
+    }).then(() => { Date.now = realNow; }, error => { Date.now = realNow; throw error; });
+}
+
+// A pause saves its place at once, whatever the minute between playing writes says.
+function pauseSavesAtOnce() {
+    return scenario(f => f.report('start', 100).then(() => {
+        equal(f.saved(), 100000, 'start writes');
+        return f.after(30, 'progress', 130, true);
+    }).then(sent => {
+        equal([sent, f.puts.length, f.saved()], [2, 2, 130000], 'a pause 30 s after the last write saves its place at once');
+        equal(f.puts[1].state.timeWatched, 30000, 'the 30 s played before the pause count as watched');
+    }));
+}
+
+// A saved pause is never rewritten, however long it lasts.
+function savedPauseNotRewritten() {
+    return scenario(f => f.report('start', 100).then(() => f.after(30, 'progress', 130, true)).then(() => {
+        const writes = f.puts.length;
+        let chain = Promise.resolve([]);
+        [5, 60, 180, 300].forEach(wait => { chain = chain.then(sent => f.after(wait, 'progress', 130, true).then(one => sent.concat(one))); });
+        return chain.then(sent => equal([sent, f.puts.length - writes], [[0, 0, 0, 0], 0], 'paused reports minutes apart send nothing'));
+    }));
+}
+
+// A seek while paused saves the new place once.
+function seekWhilePaused() {
+    return scenario(f => f.report('start', 100).then(() => f.after(30, 'progress', 130, true)).then(() => {
+        return f.after(5, 'progress', 400, true);
+    }).then(sent => {
+        equal([sent, f.puts.length, f.saved()], [2, 3, 400000], 'a seek while paused saves the new place');
+        return f.after(5, 'progress', 400, true);
+    }).then(sent => equal(sent, 0, 'the new place is not rewritten')));
+}
+
+// Playing again is held to one write a minute, counted from the last attempt.
+function playingAgain() {
+    return scenario(f => f.report('start', 100).then(() => f.after(30, 'progress', 130, true)).then(() => {
+        equal(f.puts.length, 2, 'the pause is saved');
+        return f.after(5, 'progress', 135).then(a => f.after(50, 'progress', 185).then(b => [a, b]));
+    }).then(sent => {
+        equal([sent, f.puts.length], [[0, 0], 2], 'playing within a minute of the pause write sends nothing');
+        return f.after(5, 'progress', 190);
+    }).then(sent => {
+        equal([sent, f.puts.length, f.saved()], [2, 3, 190000], 'playing writes a minute after the pause write');
+        return f.after(5, 'progress', 195);
+    }).then(sent => equal(sent, 0, 'and then waits another minute')));
+}
+
+// A failed pause write is logged once and tried again a minute later, not every report.
+function failedPauseRetries() {
+    return scenario(f => f.report('start', 100).then(() => {
+        f.failing = 'write';
+        return f.after(30, 'progress', 130, true);
+    }).then(() => {
+        equal(f.warnings(), [{ code: 'network_error', step: 'write' }], 'the failed pause write is logged with its step');
+        let chain = Promise.resolve(0);
+        for (let index = 0; index < 11; ++index) chain = chain.then(total => f.after(5, 'progress', 130, true).then(sent => total + sent));
+        return chain;
+    }).then(sent => {
+        equal([sent, f.warnings().length], [0, 1], 'reports in the next minute do not retry');
+        f.failing = '';
+        return f.after(5, 'progress', 130, true);
+    }).then(sent => {
+        equal([sent, f.puts.length, f.saved()], [2, 2, 130000], 'a minute after the failure the pause is saved');
+        return f.after(5, 'progress', 130, true).then(a => f.after(60, 'progress', 130, true).then(b => [a, b]));
+    }).then(sent => equal([sent, f.warnings().length], [[0, 0], 1], 'once saved, nothing more is sent or logged')));
+}
+
+// Start and stop write whatever the pause state.
+function startAndStop() {
+    return scenario(f => f.report('start', 100).then(() => f.after(30, 'progress', 130, true)).then(() => {
+        const writes = f.puts.length;
+        return f.after(5, 'stop', 130, true).then(sent => {
+            equal([sent, f.puts.length - writes, f.saved()], [2, 1, 130000], 'stop while paused writes');
+            return f.after(5, 'start', 130);
+        }).then(sent => equal([sent, f.puts.length - writes], [2, 2], 'start writes'));
+    }));
+}
+
+// The warning names the request that failed, and never a URL, an id or the session.
+function warningSteps() {
+    const cases = [{ failing: 'read', itemId: film }, { failing: 'lookup', itemId: unsaved }, { failing: 'write', itemId: film }];
+    return cases.reduce((chain, entry) => chain.then(() => scenario(f => {
+        f.failing = entry.failing;
+        return f.report('start', 100, undefined, entry.itemId).then(() => {
+            equal(f.warnings(), [{ code: 'network_error', step: entry.failing }], 'a failed ' + entry.failing + ' names its step');
+            const logs = JSON.stringify(f.logs);
+            ['https:', 'tt100', authKey].forEach(secret => equal(logs.indexOf(secret), -1, 'the warning leaves out ' + secret));
+        });
+    })), Promise.resolve());
+}
+
+export function runProgressContract() {
+    return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps]
+        .reduce((chain, run) => chain.then(() => run()), Promise.resolve());
+}
