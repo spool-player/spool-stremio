@@ -499,6 +499,28 @@ function skippedList(values) {
             return kept;
         }) : [];
 }
+// Why a skipped add-on is not used, as the account's health notes say it: plain words, never its address.
+const skipWhy = { local_files: 'plays files on the other device only', legacy_addon: 'uses an older add-on format',
+    addon_configuration_required: 'needs setting up in Stremio first', https_required: 'uses an unsecured connection',
+    invalid_url: "its address can't be used", unsupported_addon_resources: 'offers nothing Spool can show',
+    duplicate_addon: 'installed twice', addon_limit: 'over the add-on limit', unexpected_error: 'could not be read' };
+function skipExplanation(reason) {
+    if (Object.prototype.hasOwnProperty.call(skipWhy, reason)) return skipWhy[reason];
+    return /^invalid_manifest/.test(reason) ? 'its description could not be read' : "can't be used";
+}
+const issueDetails = 8, issueDetailLength = 80;
+// An add-on name as a health note shows it: one line, no address, cut to fit.
+function noteName(name, room) {
+    const text = String(name).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\S*:\/\/\S*/g, ' ').replace(/\s+/g, ' ').trim()
+        || 'Unnamed add-on';
+    return text.length > room ? text.slice(0, room - 1).replace(/\s+$/, '') + '\u2026' : text;
+}
+// At most eight lines: past that, the last says how many more.
+function noteLines(lines) {
+    return lines.length > issueDetails ? lines.slice(0, issueDetails - 1).concat('and ' + (lines.length - issueDetails + 1) + ' more')
+        : lines;
+}
+function counted(count, one, many) { return count === 1 ? one : count + many; }
 function transportUrl(value) {
     if (typeof value === 'string' && /^https?:\/\/[^?#]*\/stremio\/v1\/?(?:[?#].*)?$/i.test(value.trim())) fail('legacy_addon');
     try { return accountManifestUrl(value); } catch (error) {
@@ -649,6 +671,10 @@ export function createSource(configuration, sourceHost) {
     const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map(), catalogues = new Map();
     const writes = new Map(), reports = new Map();
     let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false;
+    // In memory only: the add-ons met behind each host waiting for consent, the add-ons whose stream lists
+    // offered only torrents while no streaming server was set, and the health notes last sent.
+    const waitingFor = new Map(), torrentOnly = new Set();
+    let reportedIssues;
     let library = { account: null, items: undefined, fetched: 0, pending: undefined };
     function current(snapshot) {
         if (config !== snapshot) fail('configuration_changed');
@@ -662,36 +688,47 @@ export function createSource(configuration, sourceHost) {
     }
     // A host an add-on redirected to waits for the viewer's consent, in settings and the stream picker alike, only
     // when it is HTTPS outside the local network: a granted connection holds in every add-on's requests.
-    function block(destination) {
+    function block(destination, name) {
         const origin = destination.origin;
         if (config.approvedOrigins.includes(origin) || !consentable(destination)) return false;
         if (!blocked.includes(origin)) {
             if (blocked.length >= companionLimit) return false;
             blocked = blocked.concat(origin);
         }
+        const names = waitingFor.get(origin) || [];
+        if (name && !names.includes(name)) waitingFor.set(origin, names.concat(name));
+        health();
         return true;
+    }
+    function unblock(origin) {
+        blocked = blocked.filter(value => value !== origin);
+        waitingFor.delete(origin);
+    }
+    function unblockAll() {
+        blocked = [];
+        waitingFor.clear();
     }
     function addonJson(host, addon, resource, type, id, extra, snapshot, waiting) {
         current(snapshot);
         const allowed = snapshot.approvedOrigins.concat(parseUrl(addon.url).origin);
         return json(host, endpoint(addon, resource, type, id, extra), undefined, allowed, 0, destination => {
-            if (block(destination) && waiting) waiting(destination.origin);
+            if (block(destination, addon.manifest.name) && waiting) waiting(destination.origin);
         }).then(response => {
             current(snapshot);
             return response;
         }, error => {
-            if (error.message === 'request_denied' && error.origin && config === snapshot) regrant(error.origin);
+            if (error.message === 'request_denied' && error.origin && config === snapshot) regrant(error.origin, addon.manifest.name);
             throw error;
         });
     }
     // Spool refused a host this account counts as granted: the grant is not on this device. Its add-ons wait for
     // consent again, once, where settings and the stream picker ask for it, instead of failing on every launch.
-    function regrant(origin) {
+    function regrant(origin, name) {
         if (!config.account || !config.approvedOrigins.includes(origin)) return;
         const moved = config.addons.filter(addon => addonOrigin(addon) === origin);
         config = Object.assign({}, config, { approvedOrigins: config.approvedOrigins.filter(value => value !== origin),
             addons: config.addons.filter(addon => moved.indexOf(addon) < 0), pendingAddons: config.pendingAddons.concat(moved) });
-        if (!moved.length) block(parseUrl(origin));
+        if (!moved.length) block(parseUrl(origin), name);
         reset();
         announce();
         log(sourceHost, 'info', 'Stremio add-on host needs permission', moved.length
@@ -931,7 +968,7 @@ export function createSource(configuration, sourceHost) {
         const parts = unpack(args.itemId, 2);
         return cached(streams, key(parts), host, (network, snapshot, previous) => {
             const candidates = snapshot.addons.filter(addon => supports(addon, 'stream', parts[0], parts[1]));
-            const rows = [], errors = [], connections = [];
+            const rows = [], errors = [], connections = [], offered = new Map();
             const prior = new Map((previous || []).map(row => [row.identity, row.id]));
             const seen = new Set();
             let chain = Promise.resolve();
@@ -956,6 +993,10 @@ export function createSource(configuration, sourceHost) {
                             catch (error) { reason = error.message; }
                         } else if (torrent && !snapshot.server) reason = 'streaming_server_required';
                         else if (!torrent && !reason) reason = 'unsupported_stream';
+                        const seenFrom = offered.get(addon) || { torrents: false, playable: false };
+                        if (reason === 'streaming_server_required') seenFrom.torrents = true;
+                        if (!reason) seenFrom.playable = true;
+                        offered.set(addon, seenFrom);
                         rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity,
                             title: words(stream.name) || words(stream.title) || 'Stream ' + (index + 1),
                             detail: words(stream.description) || words(stream.title) || '', addon: addon.manifest.name,
@@ -970,6 +1011,13 @@ export function createSource(configuration, sourceHost) {
                 });
             });
             return chain.then(() => {
+                if (!snapshot.server && config === snapshot) {
+                    offered.forEach((seenFrom, addon) => {
+                        if (seenFrom.playable) torrentOnly.delete(addon.url);
+                        else if (seenFrom.torrents) torrentOnly.add(addon.url);
+                    });
+                    health();
+                }
                 // A stream add-on for this title whose host this device has not granted is listed for the picker to
                 // ask right there, whatever else plays: allowing it lists its streams.
                 const waiting = snapshot.pendingAddons.filter(addon => supports(addon, 'stream', parts[0], parts[1]))
@@ -1187,6 +1235,46 @@ export function createSource(configuration, sourceHost) {
         sourceHost.emit('configuration', persisted(config));
         sourceHost.emit('capabilitiesChanged', { capabilities: capabilities() });
         sourceHost.emit('changed', {});
+        health();
+    }
+    // The account's health notes, most urgent first, from what this source already knows: no request is made
+    // for them. The two codes resolve also throws are the same, so Spool matches a failed Play to its note.
+    function issues() {
+        const review = { action: 'settings', actionLabel: 'Review add-ons' };
+        const names = addons => noteLines(unique(addons.map(addon => noteName(addon.manifest.name, issueDetailLength))));
+        const result = [];
+        if (!config.addons.concat(config.pendingAddons).some(addon => resourceNames(addon.manifest).includes('stream')))
+            result.push(Object.assign({ code: 'no_stream_addons', severity: 'warning',
+                summary: 'No add-on on this account provides streams.' }, review));
+        const torrents = config.server ? [] : config.addons.filter(addon => torrentOnly.has(addon.url));
+        if (torrents.length) result.push(Object.assign({ code: 'streaming_server_required', severity: 'warning',
+            summary: counted(torrents.length, '1 add-on needs', ' add-ons need') + ' a streaming server', details: names(torrents) }, review));
+        const waiting = unique(config.pendingAddons.map(addon => addon.manifest.name)
+            .concat(...blocked.map(origin => waitingFor.get(origin) || [])));
+        if (waiting.length) result.push(Object.assign({ code: 'connection_required', severity: 'warning',
+            summary: counted(waiting.length, '1 add-on is', ' add-ons are') + ' waiting for permission to connect',
+            details: noteLines(unique(waiting.map(name => noteName(name, issueDetailLength)))) }, review));
+        if (config.skipped.length) result.push({ code: 'addons_unsupported', severity: 'info',
+            summary: counted(config.skipped.length, "1 add-on isn't", " add-ons aren't") + ' used by Spool',
+            details: noteLines(config.skipped.map(entry => {
+                const why = skipExplanation(entry.reason);
+                return noteName(entry.name, issueDetailLength - why.length - 2) + ': ' + why;
+            })) });
+        return result;
+    }
+    // The line under the account's name, at sign-in and whenever it starts: its email, or "Add-ons only" for a source
+    // set up from add-on URLs. A reconnect draft has none until it signs in; a source not yet set up has none.
+    function accountDetail() {
+        if (config.account) return config.account.email || undefined;
+        return !draft && config.addons.length ? 'Add-ons only' : undefined;
+    }
+    // Sent when they change: an unchanged list is not repeated. A reconnect draft or a source not yet set up has none.
+    function health() {
+        if (draft || !config.account && !config.addons.length) return;
+        const list = issues(), text = JSON.stringify(list);
+        if (text === reportedIssues) return;
+        reportedIssues = text;
+        sourceHost.emit('status', { issues: list });
     }
     function network(host) { return sourceHost.http ? sourceHost : host; }
     // Library and Home operations name their failure in the log, so a phone log says which and why.
@@ -1429,11 +1517,13 @@ export function createSource(configuration, sourceHost) {
         if (record.temp && !milliseconds(state.timesWatched)) record.removed = true;
         if (record.removed) record.temp = true;
     }
+    Promise.resolve().then(health);
     if (config.account) Promise.resolve().then(() => refresh(sourceHost)).catch(error => {
         if (error.message !== 'configuration_changed') log(sourceHost, 'warn', 'Stremio add-on refresh failed', { code: error.message });
     });
     return {
-        describe: () => ({ capabilities: capabilities() }),
+        // detail replaces the line Spool saved at sign-in when the account starts; older hosts ignore it.
+        describe: () => defined({ capabilities: capabilities() }, { detail: accountDetail() }),
         // A reconnect draft holds the saved account, which QML must not see.
         configuration: () => draft ? { mode: 'setup' } : config.account ? summary() : { mode: 'manual', connections: blocked.slice(),
             configuration: { addons: config.addons, server: config.server, approvedOrigins: config.approvedOrigins } },
@@ -1499,10 +1589,10 @@ export function createSource(configuration, sourceHost) {
                     approvedOrigins: Array.from(new Set(allowed.concat(setup.serverOrigin ? [setup.serverOrigin] : []))),
                     account: null, pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [] };
                 signin = null;
-                blocked = [];
+                unblockAll();
                 reset();
                 announce();
-                return { account: 'stremio', label: 'Stremio', detail: addons.length + ' add-ons', configuration: persisted(config) };
+                return { account: 'stremio', label: 'Stremio', detail: accountDetail(), configuration: persisted(config) };
             });
         },
         // Sign-in, step 1: the password goes to Stremio only; the add-on hosts come back for the login screen to grant.
@@ -1563,12 +1653,10 @@ export function createSource(configuration, sourceHost) {
             config = { account: attempt.session, addons: attempt.addons, pendingAddons: [], server: config.server,
                 approvedOrigins: unique(attempt.addons.map(addonOrigin).concat(attempt.companions, serverOrigin ? [serverOrigin] : [])),
                 mediaOrigins: config.mediaOrigins, artworkOrigins: config.artworkOrigins, skipped: attempt.skipped };
-            blocked = [];
+            unblockAll();
             reset();
             announce();
-            const count = attempt.addons.length;
-            return { account: 'stremio:' + attempt.session.user, label: 'Stremio', detail: attempt.session.email + ' · ' + count
-                + (count === 1 ? ' add-on' : ' add-ons') + (attempt.skipped.length ? ' (' + attempt.skipped.length + ' skipped)' : '') };
+            return defined({ account: 'stremio:' + attempt.session.user, label: 'Stremio' }, { detail: accountDetail() });
         },
         refreshAccount: (args, host) => refresh(host).then(() => summary()),
         validateServer: args => {
@@ -1589,6 +1677,7 @@ export function createSource(configuration, sourceHost) {
                     approvedOrigins: value ? unique(kept.concat(parseUrl(value).origin)) : kept });
                 reset();
                 sourceHost.emit('configuration', persisted(config));
+                health();
                 return summary();
             });
         },
@@ -1607,7 +1696,7 @@ export function createSource(configuration, sourceHost) {
                 // on that host is used at once: the stream picker lists its streams again right after.
                 const ready = config.pendingAddons.filter(addon => addonOrigin(addon) === origin);
                 if (!ready.length && !blocked.includes(origin)) fail('invalid_origin');
-                blocked = blocked.filter(value => value !== origin);
+                unblock(origin);
                 if (ready.length) {
                     config = Object.assign({}, config, { approvedOrigins: unique(config.approvedOrigins.concat(origin)),
                         addons: config.addons.concat(ready), pendingAddons: config.pendingAddons.filter(addon => ready.indexOf(addon) < 0) });
@@ -1615,6 +1704,7 @@ export function createSource(configuration, sourceHost) {
                     announce();
                     return {};
                 }
+                health();
                 if (config.approvedOrigins.includes(origin)) return {};
                 config.approvedOrigins = config.approvedOrigins.concat(origin);
                 sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins });
@@ -1631,7 +1721,8 @@ export function createSource(configuration, sourceHost) {
                 sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins, mediaOrigins: config.mediaOrigins });
                 return {};
             }
-            blocked = blocked.filter(value => value !== origin);
+            unblock(origin);
+            health();
             if (config.approvedOrigins.includes(origin)) return {};
             config.approvedOrigins = config.approvedOrigins.concat(origin);
             sourceHost.emit('configuration', { approvedOrigins: config.approvedOrigins });

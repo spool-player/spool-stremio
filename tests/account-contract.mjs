@@ -90,7 +90,8 @@ function nodes(value) {
     return count;
 }
 function fixture() {
-    const f = { requests: [], events: [], logs: [], puts: [], logouts: [], collection: copy(collection), library: copy(library),
+    // Health notes (the SDK's status event) are kept apart: the assertions on events are about configuration.
+    const f = { requests: [], events: [], statuses: [], logs: [], puts: [], logouts: [], collection: copy(collection), library: copy(library),
         session: authKey, catalogMetas: [{ id: 'tt001', name: 'Beta Film', poster: 'https://images.example/beta.jpg',
             background: 'https://art.example/beta.jpg' }, { id: 'tt006', name: 'Plain Film', poster: 'http://insecure.example/p.jpg' }] };
     function account(method, body) {
@@ -127,7 +128,7 @@ function fixture() {
     }
     f.host = {
         capabilities: { originGrants: true, httpMetadata: true, search: true, downloads: true, userState: true, reporting: true },
-        emit: (type, payload) => f.events.push({ type: type, payload: copy(payload) }),
+        emit: (type, payload) => (type === 'status' ? f.statuses : f.events).push({ type: type, payload: copy(payload) }),
         log: (level, message, fields) => f.logs.push({ level: level, message: message, fields: fields }),
         http: (url, request) => {
             f.requests.push({ url: url, request: request || {} });
@@ -194,7 +195,7 @@ function signIn() {
             check(f.requests.some(entry => entry.url === catalogues + '/catalog/movie/top.json?key=private-query'), 'query-string add-on probed');
             return source.finishSignIn({}, f.host);
         }).then(result => {
-            equal(result, { account: 'stremio:user-1', label: 'Stremio', detail: email + ' · 3 add-ons (5 skipped)' },
+            equal(result, { account: 'stremio:user-1', label: 'Stremio', detail: email },
                 'login result carries no credential or configuration');
             const saved = f.events.filter(event => event.type === 'configuration');
             equal(saved.length, 1, 'one private configuration write');

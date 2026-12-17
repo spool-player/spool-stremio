@@ -31,14 +31,15 @@ function deferred() {
     return { promise: promise, release: release };
 }
 function fixture(route, options) {
-    const requests = [], events = [], logs = [];
+    // Health notes (the SDK's status event) are kept apart: the assertions on events are about configuration.
+    const requests = [], events = [], logs = [], statuses = [];
     const host = {
         capabilities: { originGrants: true, httpMetadata: true, downloads: true, search: true, unlisted: true },
         http: (url, request) => {
             requests.push({ url: url, request: request });
             return Promise.resolve(route(url, request));
         },
-        emit: (type, payload) => events.push({ type: type, payload: payload }),
+        emit: (type, payload) => (type === 'status' ? statuses : events).push({ type: type, payload: payload }),
         log: (level, message, fields) => logs.push({ level: level, message: message, fields: fields })
     };
     const configuration = Object.assign({ addons: [{ url: addon + manifestPath, manifest: basic }],

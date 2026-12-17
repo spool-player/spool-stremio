@@ -29,7 +29,7 @@ export type Capability = 'search' | 'userState' | 'reporting' | 'segments' | 'gr
     | 'remoteControl' | 'streamQuality' | 'trickplay' | 'speedTest' | 'downloads' | 'downloadTranscode'
     | 'discovery' | 'artworkOwners' | 'suggestions' | 'playbackPreferences' | 'settingsStorage'
     | 'itemActions' | 'collectionEditing' | 'playbackQueueReporting' | 'remoteTargets' | 'httpMetadata'
-    | 'originGrants' | 'lanProbe' | 'accountActivation';
+    | 'originGrants' | 'lanProbe' | 'accountActivation' | 'liveTv';
 /** Strict boolean flags; missing or false account offers disable the capability. */
 export type Capabilities = Readonly<Partial<Record<Capability, boolean>>>;
 
@@ -164,7 +164,12 @@ export type SortBy = 'SortName' | 'Random' | 'CommunityRating' | 'CriticRating' 
 /** The viewer's library filters; each is present only while set. */
 export interface BrowseFilters {
     filters?: ('IsPlayed' | 'IsUnplayed' | 'IsFavorite' | 'IsResumable')[];
+    /** Genres and discrete years match any selected value. Different keys combine with AND. */
     genres?: string[]; years?: string[]; officialRatings?: string[]; tags?: string[]; studioIds?: string[];
+    /** Inclusive release year bounds; each is sent only when explicitly supported. */
+    yearFrom?: number; yearTo?: number;
+    /** Inclusive minimum community rating out of 10; omit unrated items. Explicit opt-in. */
+    minRating?: number;
     seriesStatus?: string[]; videoTypes?: string[]; includeItemTypes?: string[];
     isHd?: boolean; is4K?: boolean; is3D?: boolean; isHdr?: boolean; hasSubtitles?: boolean; hasTrailer?: boolean;
     hasSpecialFeature?: boolean; hasThemeSong?: boolean; hasThemeVideo?: boolean; specialEpisode?: boolean;
@@ -179,13 +184,19 @@ export interface Item {
     entryId?: string;
     title: string;
     type: 'Movie' | 'Series' | 'Season' | 'Episode' | 'Audio' | 'MusicAlbum' | 'MusicArtist' | 'Playlist' | 'BoxSet'
-        | 'Folder' | 'Video' | 'MusicVideo' | 'Book' | 'Photo' | 'PhotoAlbum' | 'TvChannel' | string;
+        | 'Folder' | 'Video' | 'MusicVideo' | 'Book' | 'Photo' | 'PhotoAlbum' | 'TvChannel' | 'TvProgram' | string;
     sortName?: string; overview?: string; year?: number;
     /** 100 ns ticks; send as a decimal string when beyond 2^53. */
     runtimeTicks?: number | string; resumeTicks?: number | string;
     favorite?: boolean; played?: boolean; playCount?: number; childCount?: number; virtual?: boolean;
     datePlayed?: string; dateCreated?: string; dateUpdated?: string; premiereDate?: string; endDate?: string; status?: string;
     seriesId?: string; seriesName?: string; seasonId?: string; season?: number; episode?: number;
+    /** Inclusive ending episode number when one file spans multiple episodes (e.g. episode 1, episodeEnd 2 for E1–E2). */
+    episodeEnd?: number;
+    /** Opaque account-local identity of the underlying media file; shared across split episode items backed by one file. */
+    mediaFileId?: string;
+    /** Optional item IDs covered by a pre-collapsed multi-episode item; scoped by the host like other item IDs. */
+    coveredItemIds?: string[];
     album?: string; albumId?: string; albumArtist?: string;
     /** Passed back as `{tag}` in the artwork template, or used as-is when it is an https URL and there is no template. */
     posterTag?: string; backdropTag?: string; logoTag?: string; bannerTag?: string; thumbTag?: string;
@@ -198,6 +209,28 @@ export interface Item {
     links?: { name: string; url: string }[];
     people?: { id: string; name: string; type?: string; role?: string; imageTag?: string }[];
     variants?: Variant[];
+    /** TvChannel: the number viewers tune by, such as "7" or "7.1". */
+    channelNumber?: string;
+    /** TvChannel: an audio-only station. */
+    radio?: boolean;
+    /** TvChannel from `channels`: the programme airing now, when the source knows it. */
+    airing?: Programme;
+    /** TvProgram: the channel it airs on (scoped by the host like other item IDs). Playing an
+     *  airing programme plays this channel. */
+    channelId?: string;
+    /** TvProgram: the channel's name, for cards outside the guide. */
+    channelName?: string;
+    /** TvProgram: half-open airing window in UTC milliseconds since the epoch. */
+    startMs?: number; endMs?: number;
+}
+
+/** One guide cell. `details({itemId: id})` gives the full TvProgram item. */
+export interface Programme {
+    id: string; channelId: string; title: string;
+    /** Half-open airing window in UTC milliseconds since the epoch. */
+    startMs: number; endMs: number;
+    episodeTitle?: string; season?: number; episode?: number; thumbTag?: string;
+    flags?: ('live' | 'premiere' | 'repeat' | 'new' | 'hd' | 'movie' | 'series' | 'news' | 'kids' | 'sports')[];
 }
 
 export interface Variant {
@@ -248,6 +281,9 @@ export interface Resolved {
      * remux/transcode must not assume the original's size. Omit what is unknown; bitrate 0 is unknown. */
     delivery?: { bitrate?: number; sizeBytes?: number | string; runtimeTicks?: number | string };
     streams?: Stream[]; segments?: Segment[];
+    /** An unending live stream: Spool shows no duration, keeps no resume point or watched state,
+     *  and seeks only within what the stream itself allows. Close server sessions on `report` stop. */
+    live?: boolean;
     /** Native preview loader fetches/caches sheets or one BIF sequence using this account's headers. */
     trickplay?: { width: number; height: number; columns: number; rows: number; count: number; intervalMs: number;
         urlTemplate: string; format?: 'sprites'; headers?: Record<string, string> } |
@@ -276,7 +312,13 @@ export interface DownloadArgs {
     variantId?: string;
 }
 
-export interface Segment { type: 'Intro' | 'Outro' | 'Recap' | 'Preview' | 'Commercial'; startTicks: number | string; endTicks: number | string }
+/** Half-open source-relative bounds in 100 ns ticks. Use decimal strings for large values. */
+export interface Segment {
+    id?: string;
+    type: 'Intro' | 'Outro' | 'Credits' | 'Recap' | 'Preview' | 'Commercial';
+    startTicks: number | string;
+    endTicks: number | string;
+}
 
 // Optional catalogue operations.
 export interface ItemAction {
@@ -303,6 +345,19 @@ export interface CatalogueOperations {
     collectionMove?: Operation<{ containerId: string; entryId: string; index: number; afterEntryId: string | null }, {}>;
 }
 
+// Optional Live TV operations, liveTv capability. Lineups are per account.
+export interface LiveTvOperations {
+    /** The lineup in the source's channel order (number unless `sort` says name), as TvChannel items
+     *  with `channelNumber` and `airing`. Seekable, so the guide can ask for any row. */
+    channels?: Operation<PageArgs & { favoritesOnly?: boolean; favoritesFirst?: boolean; sort?: 'number' | 'name' }, Page>;
+    /** Programmes overlapping [startMs, endMs) on up to 100 channels and at most 24 hours, in start order. */
+    guide?: Operation<{ channelIds: string[]; startMs: number; endMs: number }, { programmes: Programme[] }>;
+    /** Programmes airing now, as TvProgram items. */
+    onNow?: Operation<PageArgs, Page>;
+    /** The span the guide holds data for; without it Spool assumes an hour ago to a week ahead. */
+    guideRange?: Operation<{}, { startMs: number; endMs: number }>;
+}
+
 // Optional preference and application-data operations.
 export interface PreferenceValues {
     /** ISO-639-2, or empty for no preference. */
@@ -316,8 +371,11 @@ export interface PreferenceOperations {
     preferencesWrite?: Operation<{ values: Partial<PreferenceValues> }, {}>;
 }
 export interface ApplicationDataOperations {
-    /** settingsStorage: maxBytes cannot exceed the host's 64 KiB/depth-16 bound. */
-    dataInfo?: Operation<{}, { maxBytes: number; conditionalWrites: boolean }>;
+    /**
+     * settingsStorage: maxBytes is per document and cannot exceed the host's 64 KiB/depth-16 bound.
+     * maxDocuments is how many documents one account may keep (host bound 64); omitted means 1.
+     */
+    dataInfo?: Operation<{}, { maxBytes: number; maxDocuments?: number; conditionalWrites: boolean }>;
     /** key is a canonical application-owned UUID, not a path; found distinguishes absent from null. */
     dataRead?: Operation<{ key: string }, { found: boolean; value?: Value; revision?: string }>;
     /** null expectedRevision is create-if-absent. Unsupported conditions must reject, not be ignored. */
@@ -382,7 +440,7 @@ export interface AccountActivationOperations {
 }
 
 export interface Source extends CatalogueOperations, PreferenceOperations, ApplicationDataOperations,
-    RemoteTargetOperations, AccountActivationOperations {
+    RemoteTargetOperations, AccountActivationOperations, LiveTvOperations {
     /** Required. Artwork templates take {itemId} {type} {tag} {width} {height} {quality} {format}.
      * Offer every available declared capability, including baseline features.
      * Missing capabilities means no offers; undeclared flags cannot enable features.
@@ -393,8 +451,9 @@ export interface Source extends CatalogueOperations, PreferenceOperations, Appli
     libraries?: Operation<{}, { items: { id: string; title: string; collectionType?: string; posterTag?: string;
         /** 'home': shown only as a Home row titled with `title` verbatim, never in the library list, nav or
          *  library pickers; its header still opens `browse({ parentId })`. The row comes from `latest`, or without
-         *  it from the first page of `browse({ parentId })` in the provider's order. Default 'library'; any other
-         *  value means 'library'. */
+         *  it from the first page only of `browse({ parentId })` in the provider's order. Collection types that
+         *  get no Latest row (playlists, livetv, boxsets, channels, folders) are not shown. Default 'library';
+         *  any other value means 'library'. */
         placement?: 'library' | 'home' }[] }>;
     browse?: Operation<PageArgs & { parentId?: string; collectionType?: string; recursive?: boolean; genre?: string;
         studio?: string; sortBy?: SortBy; sortOrder?: 'Ascending' | 'Descending'; filters?: BrowseFilters }, Page>;
@@ -415,12 +474,17 @@ export interface Source extends CatalogueOperations, PreferenceOperations, Appli
     browseIndex?: Operation<{ parentId?: string; collectionType?: string; genre?: string; studio?: string;
         filters?: BrowseFilters }, { entries: { label: string; count: number }[] }>;
     /** `supported` names the BrowseFilters this library honours, as a key or `key:value`
-     *  (`filters:IsPlayed`). When present Spool offers only those; when absent it offers
-     *  every filter except `isHdr`, which is offered only where declared. */
+     *  (`filters:IsPlayed`). When omitted from a facet response, Spool assumes support for
+     *  the original filters except `isHdr`. If this operation is absent, or the source does
+     *  not support a genre, year, rating or watched-state constraint, Spool can match it
+     *  on the browse items; populate their genres, year, communityRating, played and resumeTicks.
+     *  A watched state uses only one of IsPlayed/IsUnplayed/IsResumable; IsUnplayed may include
+     *  in-progress titles, which Spool excludes using their resumeTicks. */
     filterOptions?: Operation<{ parentId: string; collectionType?: string },
         { genres?: string[]; years?: number[]; officialRatings?: string[]; tags?: string[]; supported?: string[] }>;
 
-    resolve?: Operation<PlaybackContext & { itemId: string; variantId?: string; positionTicks: string; forceTranscode: boolean }, Resolved | PickRequest>;
+    /** itemType is the item's own type, such as TvChannel. */
+    resolve?: Operation<PlaybackContext & { itemId: string; itemType?: string; variantId?: string; positionTicks: string; forceTranscode: boolean }, Resolved | PickRequest>;
     /** Capability downloads; downloadTranscode additionally allows mode=transcoded.
      * Negotiate only; native code streams the finite file without buffering it.
      * A PickRequest repeats this call with picker answers merged into the arguments.
@@ -477,7 +541,12 @@ export type GroupAction =
     | { action: 'move'; entryId: string; index: number }
     | { action: 'remove'; entryIds: string[] }
     | { action: 'buffering'; buffering: boolean; playing: boolean; positionTicks: string; entryId: string; at: number }
-    | { action: 'ping'; ms: number };
+    | { action: 'ping'; ms: number }
+    /** The group's repeat and shuffle policy, for every member. */
+    | { action: 'repeat'; mode: 'RepeatNone' | 'RepeatAll' | 'RepeatOne' }
+    | { action: 'shuffle'; value: boolean }
+    /** This member only: the group stops waiting for it while it buffers. */
+    | { action: 'ignoreWait'; value: boolean };
 
 /** `host.emit(type, payload)`. Times are server ms since the epoch. */
 export interface Events {
@@ -498,29 +567,49 @@ export interface Events {
      * Providers must enforce who may change them. Values are booleans, not credentials or grants.
      */
     activationConfiguration: { configuration: Record<string, boolean> };
+    /** Replaces this account's health notes; an empty list clears them. Spool keeps at most 4. */
+    status: { issues: AccountIssue[] };
     group:
         | { type: 'connected' }
         | { type: 'joined' | 'update'; groupId: string; name: string; state: string; reason?: string; participants: string[]; at?: number }
         | { type: 'participants'; participants: string[] }
         | { type: 'participantJoined' | 'participantLeft'; name: string }
         | { type: 'state'; state: 'Idle' | 'Waiting' | 'Paused' | 'Playing'; reason?: string }
-        | { type: 'queue'; items: { itemId: string; entryId: string }[]; index: number; positionTicks: string; at?: number; reason?: string }
+        | { type: 'queue'; items: { itemId: string; entryId: string }[]; index: number; positionTicks: string; at?: number; reason?: string;
+            repeatMode?: 'RepeatNone' | 'RepeatAll' | 'RepeatOne'; shuffled?: boolean }
         | { type: 'command'; command: 'pause' | 'unpause' | 'seek' | 'stop'; at: number; positionTicks: string; entryId?: string; emittedAt?: number }
         | { type: 'left' }
         | { type: 'error'; code: 'group_missing' | 'access_denied' | 'create_denied' | 'join_denied' | 'disabled' | string };
     remote: RemoteCommand;
 }
 
+/** One health note about an account, shown on its card and its page. */
+export interface AccountIssue {
+    /** Stable snake_case code for diagnostics and de-duplication; never shown. */
+    code: string;
+    /** info: a note, changes nothing. warning: works, something is degraded. error: cannot be used. */
+    severity: 'info' | 'warning' | 'error';
+    /** One plain sentence, at most 120 characters, shown verbatim. No URLs or server text. */
+    summary: string;
+    /** Up to 8 lines of at most 80 characters naming what is affected and why. */
+    details?: string[];
+    /** settings opens this account's settings screen, signIn the reconnect flow, retry restarts it. */
+    action?: 'settings' | 'signIn' | 'retry';
+    /** Button label, at most 24 characters; Spool has a default per action. */
+    actionLabel?: string;
+}
+
 /** Another client asking this one to do something. */
 export type RemoteCommand =
     | { command: 'play'; itemIds: string[]; index?: number; positionTicks?: string; mode?: 'now' | 'next' | 'last' | 'shuffle' }
-    | { command: 'pause' | 'unpause' | 'playPause' | 'stop' | 'next' | 'previous' | 'rewind' | 'fastForward' | 'toggleMute' | 'stats' }
+    | { command: 'pause' | 'unpause' | 'playPause' | 'stop' | 'next' | 'previous' | 'rewind' | 'fastForward' | 'toggleMute' | 'stats'
+        | 'channelUp' | 'channelDown' }
     | { command: 'seek'; positionTicks: string }
     | { command: 'volume'; value: number } | { command: 'volumeStep'; delta: number } | { command: 'mute'; value: boolean }
     | { command: 'audioTrack' | 'subtitleTrack'; index: number }
     | { command: 'repeat'; mode: 'RepeatNone' | 'RepeatAll' | 'RepeatOne' } | { command: 'shuffle'; value: boolean }
     | { command: 'quality'; bitrate: number; height?: number }
-    | { command: 'navigate'; to: 'home' | 'search' | 'settings' | 'toggle-osd' | 'context-menu' | 'fullscreen' }
+    | { command: 'navigate'; to: 'home' | 'search' | 'settings' | 'toggle-osd' | 'context-menu' | 'fullscreen' | 'guide' }
     | { command: 'show'; itemId: string; itemType?: string; title?: string }
     | { command: 'message'; text: string } | { command: 'text'; value: string }
     | { command: 'key'; name: 'up' | 'down' | 'left' | 'right' | 'pageUp' | 'pageDown' | 'select' | 'back' | 'home' | 'end' | 'space' };

@@ -60,6 +60,17 @@ response bound loads in parts. Add a streaming server in
 the account's settings. Removing the account signs it out of Stremio. Premium profile add-on lists
 are not used.
 
+Spool names the account by its email (a source set up from add-on URLs reads "Add-ons only"), and `describe()`
+returns the same line so a Spool that supports it replaces the one it saved at sign-in when the account starts. Its health
+notes (the SDK's `status` event) say what needs attention, most urgent first: no add-on that provides streams
+(`no_stream_addons`), add-ons whose stream lists offered only torrents while no streaming server is set
+(`streaming_server_required`, known once a title's streams have been listed), add-ons waiting for permission
+to connect (`connection_required`), each a warning that opens the account's settings, and the add-ons Spool
+skips with a plain reason (`addons_unsupported`, a note only). They come from what the provider already
+knows, add-on names only and never an address, and are sent again only when they change; setting a server or
+allowing a connection clears its note. The first two codes are the ones a failed Play reports. Spool versions
+before this event show the email with no add-on count.
+
 ### Add-on URLs
 
 **Use add-on URLs instead** on the sign-in screen opens the manual setup.
