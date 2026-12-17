@@ -486,7 +486,7 @@ FocusScope {
             }
             SecondaryText {
                 Layout.fillWidth: true
-                text: "HTTP streams play directly. Torrents require your external Stremio-compatible streaming server. On a TV or phone, localhost means that device, not your computer. Selecting a stream asks before connecting to a new media host."
+                text: "HTTP streams play directly. Torrents require your external Stremio-compatible streaming server, which may connect to peers and trackers. On a TV or phone, localhost means that device, not your computer. Selecting a stream asks before connecting to a new media host."
                 wrapMode: Text.WordWrap
             }
             SecondaryText {
@@ -596,7 +596,7 @@ FocusScope {
             }
             SecondaryText {
                 Layout.fillWidth: true
-                text: "HTTP streams play directly. Torrents require your external Stremio-compatible streaming server. On a TV or phone, localhost means that device, not your computer."
+                text: "HTTP streams play directly. Torrents require your external Stremio-compatible streaming server, which may connect to peers and trackers. On a TV or phone, localhost means that device, not your computer."
                 wrapMode: Text.WordWrap
             }
             AppText {
