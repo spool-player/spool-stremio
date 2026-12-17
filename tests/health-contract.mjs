@@ -131,10 +131,17 @@ function namedByEmail() {
     const f = fixture([entries.catalog, entries.torrents, entries.local, entries.legacy]);
     return signIn(f).then(signed => {
         equal(signed.result, { account: 'stremio:user-1', label: 'Stremio', detail: email }, 'the account is its email');
+        equal(signed.source.describe().detail, email, 'and describes itself so');
         equal(f.statuses, [{ issues: [{ code: 'addons_unsupported', severity: 'info', summary: "2 add-ons aren't used by Spool",
             details: ['Local Files: plays files on the other device only', 'Example Legacy: uses an older add-on format'] }] }],
             'signing in sends the notes once; a permanent skip is info with no action');
         bounded(f, 'sign-in');
+        // Spool replaces the line it saved at sign-in with the one a starting account describes.
+        const again = createSource(copy(saved(f)), f.host);
+        equal(again.describe().detail, email, 'a source started from saved configuration describes itself with the email');
+        const draft = createSource({ setupContext: { accountId: 'a', purpose: 'reconnect' }, setupAccount: copy(saved(f)) }, f.host);
+        check(!('detail' in draft.describe()), 'a reconnect draft describes no account');
+        check(!('detail' in createSource({}, f.host).describe()), 'nor does a source not yet set up');
     });
 }
 
@@ -147,6 +154,8 @@ function addonsOnly() {
         return source.configure({ addons: [catalog + '/manifest.json'] }, f.host);
     }).then(result => {
         equal(result.detail, 'Add-ons only', 'without an account the subtitle says so');
+        equal([source.describe().detail, createSource(result.configuration, f.host).describe().detail], ['Add-ons only', 'Add-ons only'],
+            'and so does the source, set up or started again');
         equal(codes(f), ['no_stream_addons'], 'and its notes still say nothing can play');
         bounded(f, 'add-ons only');
     });

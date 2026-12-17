@@ -1262,6 +1262,12 @@ export function createSource(configuration, sourceHost) {
             })) });
         return result;
     }
+    // The line under the account's name, at sign-in and whenever it starts: its email, or "Add-ons only" for a source
+    // set up from add-on URLs. A reconnect draft has none until it signs in; a source not yet set up has none.
+    function accountDetail() {
+        if (config.account) return config.account.email || undefined;
+        return !draft && config.addons.length ? 'Add-ons only' : undefined;
+    }
     // Sent when they change: an unchanged list is not repeated. A reconnect draft or a source not yet set up has none.
     function health() {
         if (draft || !config.account && !config.addons.length) return;
@@ -1516,7 +1522,8 @@ export function createSource(configuration, sourceHost) {
         if (error.message !== 'configuration_changed') log(sourceHost, 'warn', 'Stremio add-on refresh failed', { code: error.message });
     });
     return {
-        describe: () => ({ capabilities: capabilities() }),
+        // detail replaces the line Spool saved at sign-in when the account starts; older hosts ignore it.
+        describe: () => defined({ capabilities: capabilities() }, { detail: accountDetail() }),
         // A reconnect draft holds the saved account, which QML must not see.
         configuration: () => draft ? { mode: 'setup' } : config.account ? summary() : { mode: 'manual', connections: blocked.slice(),
             configuration: { addons: config.addons, server: config.server, approvedOrigins: config.approvedOrigins } },
@@ -1585,7 +1592,7 @@ export function createSource(configuration, sourceHost) {
                 unblockAll();
                 reset();
                 announce();
-                return { account: 'stremio', label: 'Stremio', detail: 'Add-ons only', configuration: persisted(config) };
+                return { account: 'stremio', label: 'Stremio', detail: accountDetail(), configuration: persisted(config) };
             });
         },
         // Sign-in, step 1: the password goes to Stremio only; the add-on hosts come back for the login screen to grant.
@@ -1649,7 +1656,7 @@ export function createSource(configuration, sourceHost) {
             unblockAll();
             reset();
             announce();
-            return { account: 'stremio:' + attempt.session.user, label: 'Stremio', detail: attempt.session.email };
+            return defined({ account: 'stremio:' + attempt.session.user, label: 'Stremio' }, { detail: accountDetail() });
         },
         refreshAccount: (args, host) => refresh(host).then(() => summary()),
         validateServer: args => {
