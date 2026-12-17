@@ -1,0 +1,7 @@
+module Spool
+AppText 1.0 AppText.qml
+SecondaryText 1.0 SecondaryText.qml
+MenuRow 1.0 MenuRow.qml
+ActionButton 1.0 ActionButton.qml
+singleton Metrics 1.0 Metrics.qml
+singleton InputKeys 1.0 InputKeys.qml
