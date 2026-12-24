@@ -10,6 +10,8 @@ export function runBingeContract() {
         mediaOrigins: [media], account: { user: 'one', authKey: 'fixture' } };
     let missing = false, slow = false, broken = false, heads = 0, torrent = false;
     const server = 'http://127.0.0.1:11470';
+    let reverse = false, firstReply, deadline, releaseTimer, started;
+    const subtitleRequests = [];
     const host = {
         log: () => {},
         emit: (name, patch) => { if (name === 'configuration') Object.assign(config, patch); },
@@ -21,14 +23,26 @@ export function runBingeContract() {
             if (url.endsWith('addonCollectionGet')) return Promise.resolve({ status: 200,
                 body: JSON.stringify({ result: { addons: addons.map(addon =>
                     ({ transportUrl: addon.url, manifest: addon.manifest })) } }) });
+            if (url.endsWith('datastoreGet')) return Promise.resolve({ status: 503, body: '{}' });
             if (url.endsWith('/create')) return Promise.resolve({ status: 200, body: '{}' });
             if (url.endsWith('/stats.json')) return Promise.resolve({ status: 200,
                 body: JSON.stringify({ files: [{ name: 'sample.mp4' }, { name: 'episode.mkv' }] }) });
             const first = url.includes('first.invalid');
+            if (url.includes('/subtitles/')) {
+                const name = first ? 'first' : 'second';
+                subtitleRequests.push(name);
+                const response = { status: 200, body: JSON.stringify({ subtitles: [
+                    { url: media + '/' + name + '.vtt', title: name }, { url: 'https://elsewhere.invalid/ignored.vtt' }
+                ] }) };
+                if (first && slow) return new Promise(() => {});
+                if (reverse && first) return new Promise(resolve => { firstReply = () => resolve(response); });
+                if (reverse && firstReply) Promise.resolve().then(firstReply);
+                return Promise.resolve(response);
+            }
             if (first && slow) return new Promise(() => {});
-            if (url.includes('/subtitles/')) return Promise.resolve({ status: 200, body: '{"subtitles":[]}' });
             const streams = [{ name: 'HD', url: media + '/other.mp4' },
                 { name: 'HD', url: media + (first ? '/wrong.mp4' : '/right.mp4'),
+                    subtitles: [{ url: media + '/inline.vtt', title: 'inline' }],
                     behaviorHints: { bingeGroup: missing && !first ? 'different' : 'release' } }];
             if (torrent) streams[1] = { infoHash: 'a'.repeat(40), fileIdx: 1, behaviorHints: { bingeGroup: 'release' } };
             return Promise.resolve({ status: 200, body: JSON.stringify({ streams: streams }) });
@@ -44,13 +58,29 @@ export function runBingeContract() {
     function next(series) { return source.resolve({ itemId: item(series, 2), autoAdvance: true }, host); }
     function picker(result) { check(result.pick && result.pick.kind === 'stream', 'expected stream picker'); }
     function plays(result) { check(result.url === media + '/right.mp4', 'match group and add-on'); }
-    return choose('show', 3).then(() => {
+    function titles(result) { return result.streams.map(track => track.title).join(','); }
+    return choose('show', 3).then(result => {
+        check(titles(result) === 'inline,first,second', 'manual subtitle order');
+        reverse = true;
         source = createSource(config, host);
         return next('show');
-    }).then(plays).then(() => source.resolve({ itemId: item('show', 2) }, host)).then(picker)
+    }).then(result => {
+        plays(result);
+        check(titles(result) === 'inline,first,second', 'Next preserves all subtitle sources in manual order');
+        reverse = false;
+    }).then(() => source.resolve({ itemId: item('show', 2) }, host)).then(picker)
         .then(() => source.streams({ itemId: item('show', 2) }, host)).then(list => {
             return source.resolve({ itemId: item('show', 2), stream: list.items[0].id }, host);
-        }).then(plays).then(() => {
+        }).then(result => {
+            plays(result);
+            return source.report({ event: 'stop', itemId: item('show', 2), variantId: result.variantId,
+                positionTicks: '1000000', subtitleStreamIndex: 2 }, host);
+        }).then(() => {
+            subtitleRequests.length = 0;
+            return source.resolve({ itemId: item('show', 3), autoAdvance: true }, host);
+        }).then(result => {
+            check(subtitleRequests.join(',') === 'second,first', 'previously used subtitle source gets priority');
+            check(titles(result) === 'inline,first,second', 'priority keeps the displayed order');
             return source.download({ itemId: item('show', 2), autoAdvance: true, mode: 'original' }, host);
         }).then(picker).then(() => {
             missing = true;
@@ -95,6 +125,28 @@ export function runBingeContract() {
             check(result.url && result.url.endsWith('/1'), 'torrent uses enumerated recommended file');
             torrent = false;
             slow = true;
-            return next('s100');
-        }).then(plays);
+            subtitleRequests.length = 0;
+            host.delay = ms => {
+                deadline = ms;
+                return new Promise(resolve => { releaseTimer = resolve; });
+            };
+            const head = new Promise(resolve => { started = resolve; });
+            const request = host.http;
+            host.http = (url, options) => {
+                if (options && options.method === 'HEAD') {
+                    check(subtitleRequests.length === 2, 'subtitle requests start before preflight');
+                    started();
+                }
+                return request(url, options);
+            };
+            const playback = next('s100');
+            check(deadline === 3000, 'automatic deadline starts on Next');
+            return head.then(() => {
+                releaseTimer();
+                return playback;
+            });
+        }).then(result => {
+            plays(result);
+            check(titles(result) === 'inline,second', 'deadline keeps completed subtitles despite stalled first add-on');
+        });
 }

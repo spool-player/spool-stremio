@@ -113,8 +113,8 @@ play (the add-on's `fileIdx` recommendation is marked). Retry is available when 
 not yet arrived. Only an enumerated file index is accepted, never arbitrary paths or indices.
 The remaining choices keep add-on and stream order. Playback includes inline and add-on subtitle
 files on the selected media origin, as Spool fetches them with that stream's request headers.
-Automatic matches use inline subtitles and the matched add-on's subtitles so another add-on
-cannot hold up the next episode.
+On Next and automatic advance, subtitle requests run alongside stream lookup. Spool waits up
+to three seconds from the start of lookup and lists the available tracks in the usual order.
 
 ## External streaming server
 

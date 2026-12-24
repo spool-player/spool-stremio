@@ -1102,49 +1102,68 @@ export function createSource(configuration, sourceHost) {
         return Promise.resolve({ url: parsed.url, origin: parsed.origin, container: selected,
             headers: choice.headers, variantId: choice.id });
     }
-    function subtitles(args, choice, origin, host, snapshot, automatic) {
-        const parts = unpack(args.itemId, 2);
-        const rows = [], seen = new Set();
+    // Reported track indexes are a scheduling hint only. Keep the source mapping local to this playback.
+    let lastTracks;
+    function subtitleLookup(parts, host, snapshot, automatic) {
+        const candidates = snapshot.addons.filter(addon => supports(addon, 'subtitles', parts[0], parts[1]));
+        const results = [];
+        if (!candidates.length) return Promise.resolve(results);
+        const order = candidates.map((addon, index) => index);
+        if (automatic && lastTracks && lastTracks.series === parts[2]) {
+            const index = candidates.indexOf(lastTracks.selected);
+            if (index > 0) order.unshift(order.splice(index, 1)[0]);
+        }
         let expired = false;
-        function append(entries) {
-            if (expired || !Array.isArray(entries)) return;
+        // Reserve one operation HTTP slot for the media preflight. Keep manual lookup sequential.
+        const requests = pool(order, automatic ? httpSlots - 1 : 1, index => {
+            if (expired) return;
+            const addon = candidates[index];
+            return addonJson(host, addon, 'subtitles', parts[0], parts[1], '', snapshot).then(response => {
+                if (!expired) results[index] = { addon: addon, entries: response.subtitles };
+            }, error => {
+                if (cancelled(error) || error.message === 'configuration_changed') throw error;
+                if (!expired) log(host, 'warn', 'Add-on subtitle request failed', { code: error.message });
+            });
+        });
+        function finish() {
+            expired = true;
+            return results;
+        }
+        // The lookup can finish before the stream, or outlive a miss/consent prompt. Observe errors immediately.
+        const ready = requests.then(finish, error => {
+            expired = true;
+            return { error: error };
+        });
+        if (!host.delay) return ready;
+        return Promise.race([ready, host.delay(automatic ? 3000 : 2000).then(finish, finish)]);
+    }
+    function subtitles(parts, choice, result, host, snapshot, lookup) {
+        const sources = [];
+        const rows = [], seen = new Set();
+        function append(entries, addon) {
+            if (!Array.isArray(entries)) return;
             entries.forEach(entry => {
                 if (!object(entry) || rows.length >= 64) return;
                 let parsed;
                 try { parsed = parseUrl(entry.url); } catch (_) { return; }
-                if (parsed.origin !== origin || seen.has(parsed.url)) return;
+                if (parsed.origin !== result.origin || seen.has(parsed.url)) return;
                 seen.add(parsed.url);
                 const language = words(entry.lang);
+                sources.push(addon);
                 rows.push({ index: rows.length, type: 'Subtitle', external: true, url: parsed.url,
                     language: language && /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(language) ? language : undefined,
                     title: words(entry.title) });
             });
         }
         append(choice.stream.subtitles);
-        // An unrelated add-on can also serve subtitles. Do not wait on it after an automatic match.
-        const candidates = snapshot.addons.filter(addon => (!automatic || addon.manifest.id === choice.addonId)
-            && supports(addon, 'subtitles', parts[0], parts[1]));
-        function found() { return rows.length ? rows.slice() : undefined; }
-        if (!candidates.length || rows.length >= 64) return Promise.resolve(found());
-        let chain = Promise.resolve();
-        candidates.forEach(addon => {
-            chain = chain.then(() => {
-                if (!expired && rows.length < 64) return addonJson(host, addon, 'subtitles', parts[0], parts[1], '', snapshot);
-                return undefined;
-            }).then(response => {
-                if (response) append(response.subtitles);
-            }, error => {
-                if (cancelled(error) || error.message === 'configuration_changed') throw error;
-                if (!expired) log(host, 'warn', 'Add-on subtitle request failed', { code: error.message });
-            });
+        const pending = lookup || (rows.length >= 64 ? Promise.resolve([]) : subtitleLookup(parts, host, snapshot, false));
+        return pending.then(results => {
+            current(snapshot);
+            if (results.error) throw results.error;
+            results.forEach(value => append(value.entries, value.addon));
+            lastTracks = { series: parts[2], itemId: key(parts), variantId: result.variantId, sources: sources };
+            return rows.length ? rows : undefined;
         });
-        if (!host.delay) return chain.then(found);
-        // Leave time to settle the playback operation when optional add-ons stall.
-        function finish() {
-            expired = true;
-            return found();
-        }
-        return Promise.race([chain.then(found), host.delay(2000).then(finish, finish)]);
     }
     function resolve(args, host, download) {
         if (download && args.mode !== 'original') fail('download_transcode_unavailable');
@@ -1158,25 +1177,26 @@ export function createSource(configuration, sourceHost) {
             const cachedAuto = release && streams.get(key([parts, release.addon]));
             const auto = cachedAuto && cachedAuto.value && cachedAuto.value.find(row =>
                 row.id === args.stream && matchesRelease(row, release));
-            if (auto) return open(auto, args.file, true).catch(fallback);
+            if (auto) return open(auto, args.file, subtitleLookup(parts, host, snapshot, true)).catch(fallback);
             return chosen(args, host).then(choice => open(choice, args.file));
         }
         if (!release) return Promise.resolve(picker);
+        const lookup = subtitleLookup(parts, host, snapshot, true);
         // Only this add-on can match. The picker still fetches the full list on a miss.
         return streamList(args, host, true, release).then(rows => {
             const choice = rows.find(row => matchesRelease(row, release));
             if (!choice) return picker;
-            if (choice.kind !== 'Torrent') return open(choice, undefined, true);
+            if (choice.kind !== 'Torrent') return open(choice, undefined, lookup);
             return torrentFiles(choice, host).then(files => {
                 const file = files.find(row => row.recommended) || (files.length === 1 && files[0]);
-                return file ? open(choice, file.id, true) : picker;
+                return file ? open(choice, file.id, lookup) : picker;
             });
         }).catch(fallback);
         function fallback(error) {
             if (cancelled(error) || error.message === 'configuration_changed') throw error;
             return picker;
         }
-        function open(choice, file, automatic) {
+        function open(choice, file, lookup) {
             current(snapshot);
             if (choice.kind === 'Torrent' && (file === undefined || file === null)) return { pick: { kind: 'torrent', itemId: args.itemId,
                 stream: choice.id, download: !!download } };
@@ -1224,9 +1244,9 @@ export function createSource(configuration, sourceHost) {
                         return { url: result.url, headers: result.headers, container: result.container,
                             size: size };
                     }
-                    return subtitles(args, choice, result.origin, host, snapshot, automatic).then(tracks => {
+                    return subtitles(parts, choice, result, host, snapshot, lookup).then(tracks => {
                         current(snapshot);
-                        if (parts.length === 3 && !automatic) remember(parts[2], choice);
+                        if (parts.length === 3 && !lookup) remember(parts[2], choice);
                         return { url: result.url, headers: result.headers, container: result.container, streams: tracks,
                             variantId: result.variantId, playMethod: 'DirectPlay',
                             source: size ? { bitrate: 0, width: 0, height: 0, sizeBytes: size } : undefined,
@@ -1237,6 +1257,7 @@ export function createSource(configuration, sourceHost) {
         }
     }
     function reset() {
+        lastTracks = undefined;
         catalogues.clear();
         streams.clear();
         torrents.clear();
@@ -1767,6 +1788,8 @@ export function createSource(configuration, sourceHost) {
             if (!config.account) fail('unsupported_capability');
             if (!['start', 'progress', 'stop'].includes(args.event)) fail('invalid_report');
             const target = libraryTarget(args.itemId), position = positionMs(args.positionTicks);
+            if (lastTracks && lastTracks.itemId === args.itemId && lastTracks.variantId === args.variantId)
+                lastTracks.selected = lastTracks.sources[args.subtitleStreamIndex];
             const now = Date.now(), last = reports.get(target.id);
             if (args.event === 'progress' && !progressDue(last, position, args.paused === true, now)) return {};
             const elapsed = last ? now - last.at + 5000 : 0;
