@@ -927,10 +927,43 @@ export function createSource(configuration, sourceHost) {
         }
         return meta(args, host).then(value => item(value, parts[0]));
     }
-    function streamList(args, host, refresh) {
+    // Keep only opaque series, manifest and group identifiers in this account's private configuration.
+    const releases = new Map();
+    if (object(stored.releases) && stored.releases.user === (saved && saved.user) && Array.isArray(stored.releases.items))
+        stored.releases.items.slice(-100).forEach(entry => {
+            if (object(entry) && identifier(entry.series) && words(entry.addon) && words(entry.group))
+                releases.set(entry.series, { series: entry.series, addon: entry.addon, group: entry.group });
+        });
+    function group(row) {
+        const hints = row.stream && row.stream.behaviorHints;
+        return object(hints) && words(hints.bingeGroup);
+    }
+    function preferred(parts) {
+        const entry = parts.length === 3 && releases.get(parts[2]);
+        if (!entry) return;
+        // Two installations can share a manifest id. Never guess which configuration the viewer picked.
+        const matches = config.addons.concat(config.pendingAddons).filter(addon => addon.manifest.id === entry.addon);
+        if (matches.length === 1 && config.addons.includes(matches[0])) return entry;
+    }
+    function matchesRelease(row, entry) {
+        return !row.disabled && row.addonId === entry.addon && group(row) === entry.group;
+    }
+    function remember(series, row) {
+        const removed = releases.delete(series);
+        const value = group(row);
+        // At most 100 UTF-16 records must fit in a 256 KiB configuration event.
+        if (value && series.length + row.addonId.length + value.length <= 1024) {
+            releases.set(series, { series: series, addon: row.addonId, group: value });
+            if (releases.size > 100) releases.delete(releases.keys().next().value);
+        } else if (!removed) return;
+        sourceHost.emit('configuration', { releases: { user: config.account && config.account.user,
+            items: Array.from(releases.values()) } });
+    }
+    function streamList(args, host, refresh, release) {
         const parts = unpack(args.itemId, 2);
-        return cached(streams, key(parts), host, (network, snapshot, previous) => {
-            const candidates = snapshot.addons.filter(addon => supports(addon, 'stream', parts[0], parts[1]));
+        return cached(streams, release ? key([parts, release.addon]) : key(parts), host, (network, snapshot, previous) => {
+            const candidates = snapshot.addons.filter(addon => (!release || addon.manifest.id === release.addon)
+                && supports(addon, 'stream', parts[0], parts[1]));
             const rows = [], errors = [], connections = [];
             const prior = new Map((previous || []).map(row => [row.identity, row.id]));
             const seen = new Set();
@@ -958,7 +991,7 @@ export function createSource(configuration, sourceHost) {
                         else if (!torrent && !reason) reason = 'unsupported_stream';
                         rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity,
                             title: words(stream.name) || words(stream.title) || 'Stream ' + (index + 1),
-                            detail: words(stream.description) || words(stream.title) || '', addon: addon.manifest.name,
+                            addonId: addon.manifest.id, detail: words(stream.description) || words(stream.title) || '', addon: addon.manifest.name,
                             direct: direct, headers: headers, kind: torrent ? 'Torrent' : direct ? 'HTTP' : 'Unsupported',
                             disabled: !!reason, reason: reason, stream: stream });
                     });
@@ -1069,7 +1102,7 @@ export function createSource(configuration, sourceHost) {
         return Promise.resolve({ url: parsed.url, origin: parsed.origin, container: selected,
             headers: choice.headers, variantId: choice.id });
     }
-    function subtitles(args, choice, origin, host, snapshot) {
+    function subtitles(args, choice, origin, host, snapshot, automatic) {
         const parts = unpack(args.itemId, 2);
         const rows = [], seen = new Set();
         let expired = false;
@@ -1088,7 +1121,9 @@ export function createSource(configuration, sourceHost) {
             });
         }
         append(choice.stream.subtitles);
-        const candidates = snapshot.addons.filter(addon => supports(addon, 'subtitles', parts[0], parts[1]));
+        // An unrelated add-on can also serve subtitles. Do not wait on it after an automatic match.
+        const candidates = snapshot.addons.filter(addon => (!automatic || addon.manifest.id === choice.addonId)
+            && supports(addon, 'subtitles', parts[0], parts[1]));
         function found() { return rows.length ? rows.slice() : undefined; }
         if (!candidates.length || rows.length >= 64) return Promise.resolve(found());
         let chain = Promise.resolve();
@@ -1115,15 +1150,39 @@ export function createSource(configuration, sourceHost) {
         if (download && args.mode !== 'original') fail('download_transcode_unavailable');
         if (!download && args.forceTranscode) fail('transcode_unavailable');
         const snapshot = config;
-        unpack(args.itemId, 2);
-        if (!args.stream) return Promise.resolve({ pick: { kind: 'stream', itemId: args.itemId, download: !!download } });
-        return chosen(args, host).then(choice => {
+        const parts = unpack(args.itemId, 2);
+        const picker = { pick: { kind: 'stream', itemId: args.itemId, download: !!download } };
+        const release = !download && args.autoAdvance === true && preferred(parts);
+        if (args.stream) {
+            // A consent answer resumes the matched row. A fresh picker answer always wins, even on Next.
+            const cachedAuto = release && streams.get(key([parts, release.addon]));
+            const auto = cachedAuto && cachedAuto.value && cachedAuto.value.find(row =>
+                row.id === args.stream && matchesRelease(row, release));
+            if (auto) return open(auto, args.file, true).catch(fallback);
+            return chosen(args, host).then(choice => open(choice, args.file));
+        }
+        if (!release) return Promise.resolve(picker);
+        // Only this add-on can match. The picker still fetches the full list on a miss.
+        return streamList(args, host, true, release).then(rows => {
+            const choice = rows.find(row => matchesRelease(row, release));
+            if (!choice) return picker;
+            if (choice.kind !== 'Torrent') return open(choice, undefined, true);
+            return torrentFiles(choice, host).then(files => {
+                const file = files.find(row => row.recommended) || (files.length === 1 && files[0]);
+                return file ? open(choice, file.id, true) : picker;
+            });
+        }).catch(fallback);
+        function fallback(error) {
+            if (cancelled(error) || error.message === 'configuration_changed') throw error;
+            return picker;
+        }
+        function open(choice, file, automatic) {
             current(snapshot);
-            if (choice.kind === 'Torrent' && (args.file === undefined || args.file === null)) return { pick: { kind: 'torrent', itemId: args.itemId,
-                stream: args.stream, download: !!download } };
+            if (choice.kind === 'Torrent' && (file === undefined || file === null)) return { pick: { kind: 'torrent', itemId: args.itemId,
+                stream: choice.id, download: !!download } };
             function consent(origin) {
-                return { pick: { kind: 'consent', itemId: args.itemId, stream: args.stream,
-                    file: args.file === undefined ? null : args.file, origin: origin, download: !!download } };
+                return { pick: { kind: 'consent', itemId: args.itemId, stream: choice.id,
+                    file: file === undefined ? null : file, origin: origin, download: !!download } };
             }
             // Debrid and other resolver links answer with a redirect to their CDN. The player would follow it
             // unchecked, so it is followed here: each new host needs the same consent as a stream host, and the
@@ -1140,7 +1199,7 @@ export function createSource(configuration, sourceHost) {
                         : crossOriginHeaders(headers), hops + 1);
                 });
             }
-            return target(choice, args.file, host, snapshot).then(result => {
+            return target(choice, file, host, snapshot).then(result => {
                 current(snapshot);
                 if (!approved(result.url)) return consent(result.origin);
                 return preflight(result.url, result.headers, 0).then(final => {
@@ -1165,8 +1224,9 @@ export function createSource(configuration, sourceHost) {
                         return { url: result.url, headers: result.headers, container: result.container,
                             size: size };
                     }
-                    return subtitles(args, choice, result.origin, host, snapshot).then(tracks => {
+                    return subtitles(args, choice, result.origin, host, snapshot, automatic).then(tracks => {
                         current(snapshot);
+                        if (parts.length === 3 && !automatic) remember(parts[2], choice);
                         return { url: result.url, headers: result.headers, container: result.container, streams: tracks,
                             variantId: result.variantId, playMethod: 'DirectPlay',
                             source: size ? { bitrate: 0, width: 0, height: 0, sizeBytes: size } : undefined,
@@ -1174,7 +1234,7 @@ export function createSource(configuration, sourceHost) {
                     });
                 });
             });
-        });
+        }
     }
     function reset() {
         catalogues.clear();
@@ -1512,6 +1572,7 @@ export function createSource(configuration, sourceHost) {
             });
             return chain.then(() => {
                 if (generation !== setupGeneration) fail('configuration_changed');
+                if (config.account || (draft && saved)) releases.clear();
                 config = { addons: addons, server: server,
                     approvedOrigins: Array.from(new Set(allowed.concat(setup.serverOrigin ? [setup.serverOrigin] : []))),
                     account: null, pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [] };
@@ -1577,6 +1638,8 @@ export function createSource(configuration, sourceHost) {
             signin = null;
             ++setupGeneration;
             const serverOrigin = config.server ? parseUrl(config.server).origin : '';
+            const previous = draft ? saved : config.account;
+            if (!previous || previous.user !== attempt.session.user) releases.clear();
             config = { account: attempt.session, addons: attempt.addons, pendingAddons: [], server: config.server,
                 approvedOrigins: unique(attempt.addons.map(addonOrigin).concat(attempt.companions, serverOrigin ? [serverOrigin] : [])),
                 mediaOrigins: config.mediaOrigins, artworkOrigins: config.artworkOrigins, skipped: attempt.skipped };
@@ -1785,6 +1848,9 @@ export function createSource(configuration, sourceHost) {
         }),
         // With nothing playable, connect names the first add-on host to allow, for the picker to ask at once.
         streams: (args, host) => streamList(args, host, true).then(rows => {
+            const release = preferred(unpack(args.itemId, 2));
+            const index = release ? rows.findIndex(row => matchesRelease(row, release)) : -1;
+            if (index > 0) rows.unshift(rows.splice(index, 1)[0]);
             const result = { items: rows.map(row => ({ id: row.id, title: row.title, detail: row.detail, addon: row.addon, kind: row.kind,
                 disabled: row.disabled, reason: row.reason, origin: row.origin })) };
             const ask = !rows.some(row => !row.disabled) && rows.find(row => row.reason === 'connection_required' && row.origin);
