@@ -1424,10 +1424,11 @@ export function createSource(configuration, sourceHost) {
         return true;
     }
     // Spool reports progress every few seconds; Stremio needs far fewer writes. Playing writes at most once a minute.
-    // A pause saves its place (to the second) at once, then nothing while that place is saved; a failed or unfinished
-    // write of it is tried again once a minute, so a paused app in the background does not retry every report.
-    function progressDue(last, position, paused, now) {
+    // A pause or seek saves its place at once, then repeated paused reports write nothing; a failed write retries after a minute.
+    function progressDue(last, position, paused, reason, now) {
         if (!last) return true;
+        if (reason === 'seek') return !last.saved || position !== last.position;
+        if (reason === 'pause') return !last.paused || !last.saved || Math.abs(position - last.position) >= 1000;
         if (paused && Math.abs(position - last.position) >= 1000) return true;
         if (paused && last.saved) return false;
         return now - last.at >= progressWriteMs;
@@ -1467,15 +1468,18 @@ export function createSource(configuration, sourceHost) {
         });
     }
     // Mirrors stremio-core's player bookkeeping; credits (last 10%) advance a series or clear the position on stop.
-    function playback(record, state, target, position, elapsed, stop, failed, parent) {
+    function playback(record, state, target, position, elapsed, stop, failed, parent, playerDuration, reason) {
         const video = videoOf(record, target);
         state.lastWatched = new Date().toISOString();
-        if (!nextVideo(state, video)) {
+        if (!nextVideo(state, video) && reason !== 'seek') {
             const delta = Math.min(Math.max(0, position - milliseconds(state.timeOffset)), elapsed);
             state.timeWatched = milliseconds(state.timeWatched) + delta;
             state.overallTimeWatched = milliseconds(state.overallTimeWatched) + delta;
         }
-        if (!milliseconds(state.duration) && runtimeOf(target)) state.duration = runtimeOf(target);
+        if (!milliseconds(state.duration)) {
+            const known = playerDuration || runtimeOf(target);
+            if (known) state.duration = known;
+        }
         const duration = milliseconds(state.duration);
         if (stop && !failed && duration && position > duration * 0.9) {
             const next = !live(record) && target.video ? nextEpisode(parent, video, Date.now()) : undefined;
@@ -1734,17 +1738,18 @@ export function createSource(configuration, sourceHost) {
             if (!config.account) fail('unsupported_capability');
             if (!['start', 'progress', 'stop'].includes(args.event)) fail('invalid_report');
             const target = libraryTarget(args.itemId), position = positionMs(args.positionTicks);
+            const playerDuration = args.runtimeTicks !== undefined && args.runtimeTicks !== null ? positionMs(args.runtimeTicks) : 0;
             const now = Date.now(), last = reports.get(target.id);
-            if (args.event === 'progress' && !progressDue(last, position, args.paused === true, now)) return {};
+            if (args.event === 'progress' && !progressDue(last, position, args.paused === true, args.reason, now)) return {};
             const elapsed = last ? now - last.at + 5000 : 0;
-            // The last write attempted for this title: when, which position, and whether it was saved.
-            const attempt = { at: now, position: position, saved: false };
+            // The last write attempted for this title: when, which position, pause state, and whether it was saved.
+            const attempt = { at: now, position: position, paused: args.paused === true, saved: false };
             reports.delete(target.id);
             if (args.event !== 'stop') reports.set(target.id, attempt);
             if (reports.size > 64) reports.delete(reports.keys().next().value);
             const load = args.event === 'stop' && !args.failed ? seriesMeta(target, host) : Promise.resolve(undefined);
             return load.then(parent => writeLibrary(args.itemId, host, true, (record, state) => playback(record, state, target,
-                position, elapsed, args.event === 'stop', args.failed === true, parent))).then(() => {
+                position, elapsed, args.event === 'stop', args.failed === true, parent, playerDuration, args.reason))).then(() => {
                 attempt.saved = true;
                 return {};
             }, error => {

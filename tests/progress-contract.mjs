@@ -10,6 +10,7 @@ const manifest = { id: 'example.addon', name: 'Example Add-on', version: '1.0.0'
     idPrefixes: ['tt'], catalogs: [] };
 const metas = {
     tt1002: { id: 'tt1002', type: 'movie', name: 'Example Unsaved Film', runtime: '90 min' },
+    tt1003: { id: 'tt1003', type: 'movie', name: 'Example No Runtime Film' },
     tt2001: { id: 'tt2001', type: 'series', name: 'Example Series', videos: [
         { id: 'tt2001:1:1', season: 1, episode: 1, title: 'One', released: '2025-01-01T00:00:00Z' },
         { id: 'tt2001:1:2', season: 1, episode: 2, title: 'Two', released: '2025-01-08T00:00:00Z' },
@@ -83,13 +84,13 @@ function fixture() {
         pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [], approvedOrigins: [addon],
         addons: [{ url: addon + '/manifest.json', manifest: manifest }] }, f.host);
     // A skipped report answers at once, a write with a promise; either way the test waits for it.
-    f.report = (event, position, paused, itemId) => Promise.resolve(f.source.report(Object.assign({ event: event,
-        itemId: itemId || film, positionTicks: seconds(position) }, paused === undefined ? {} : { paused: paused }), f.host));
+    f.report = (event, position, paused, itemId, extra) => Promise.resolve(f.source.report(Object.assign({ event: event,
+        itemId: itemId || film, positionTicks: seconds(position) }, paused === undefined ? {} : { paused: paused }, extra || {}), f.host));
     // Advances the clock, reports, and answers how many requests the report sent.
-    f.after = (wait, event, position, paused, itemId) => {
+    f.after = (wait, event, position, paused, itemId, extra) => {
         f.now += wait * 1000;
         const before = f.requests.length;
-        return f.report(event, position, paused, itemId).then(() => f.requests.length - before);
+        return f.report(event, position, paused, itemId, extra).then(() => f.requests.length - before);
     };
     f.saved = () => f.puts.length ? f.puts[f.puts.length - 1].state.timeOffset : undefined;
     f.warnings = () => f.logs.filter(entry => entry.message === 'Stremio progress write failed').map(entry => entry.fields);
@@ -257,8 +258,79 @@ function finishedEpisodeAdvances() {
     }));
 }
 
+// reason: pause, seek and stop write at once; repeated paused reports write nothing; S4: runtimeTicks fills missing duration.
+function reasonAndRuntimeTicks() {
+    const noRuntime = JSON.stringify(['movie', 'tt1003']);
+    return scenario(f => f.report('start', 100, false).then(() => {
+        // Playing seek inside the 60 s window writes immediately without inflating timeWatched.
+        return f.after(10, 'progress', 500, false, film, { reason: 'seek' });
+    }).then(sent => {
+        equal([sent, f.saved(), f.puts[f.puts.length - 1].state.timeWatched], [2, 500000, 0],
+            'playing seek writes at once without counting jumped time as watched');
+        // Pause right after seek (same second) still writes because playback transitioned to paused.
+        return f.after(1, 'progress', 500, true, film, { reason: 'pause' });
+    }).then(sent => {
+        equal(sent, 2, 'pause writes immediately on transition to paused');
+        // Repeated paused reports (tick, volume, pause, unknown) write nothing.
+        return f.after(10, 'progress', 500, true, film, { reason: 'tick' })
+            .then(a => f.after(10, 'progress', 500, true, film, { reason: 'volume' }).then(b => [a, b]))
+            .then(pair => f.after(60, 'progress', 500, true, film, { reason: 'pause' }).then(c => pair.concat(c)))
+            .then(list => f.after(60, 'progress', 500, true, film, { reason: 'unknown_future' }).then(d => list.concat(d)));
+    }).then(sent => {
+        equal(sent, [0, 0, 0, 0], 'repeated paused reports write nothing');
+        // S4: player runtimeTicks fills missing duration so the 90% credits rule works; existing duration is kept.
+        return f.report('start', 100, false, film, { runtimeTicks: seconds(1234) });
+    }).then(() => {
+        equal(f.puts[f.puts.length - 1].state.duration, 6000000, 'existing record duration is preserved');
+        return f.report('start', 10, false, noRuntime, { runtimeTicks: seconds(1000) });
+    }).then(() => {
+        equal(f.puts[f.puts.length - 1].state.duration, 1000000, 'player runtimeTicks fills missing duration');
+        return f.after(5, 'stop', 950, false, noRuntime, { runtimeTicks: seconds(1000) });
+    }).then(() => {
+        equal([f.puts[f.puts.length - 1].state.duration, f.puts[f.puts.length - 1].state.timeOffset], [1000000, 0],
+            'filled duration enables the 90% credits clear on stop');
+    }));
+}
+
+// Older host omitting all new optional report fields produces the exact same wire bodies byte for byte.
+function olderHostCompatibility() {
+    const fixed = '2027-01-15T08:00:00.000Z';
+    const realIso = Date.prototype.toISOString;
+    return scenario(f => {
+        const bodies = [];
+        const origHttp = f.host.http;
+        f.host.http = (url, req) => {
+            if (url === api + 'datastorePut') bodies.push(req.body);
+            return origHttp(url, req);
+        };
+        Date.prototype.toISOString = () => fixed;
+        return f.source.report({ event: 'start', itemId: film, positionTicks: seconds(100) }, f.host).then(() => {
+            f.now += 30000;
+            return f.source.report({ event: 'progress', itemId: film, positionTicks: seconds(130), paused: true }, f.host);
+        }).then(() => {
+            f.now += 60000;
+            return f.source.report({ event: 'progress', itemId: film, positionTicks: seconds(130), paused: true }, f.host);
+        }).then(() => {
+            f.now += 5000;
+            return f.source.report({ event: 'stop', itemId: film, positionTicks: seconds(130), paused: true }, f.host);
+        }).then(() => {
+            Date.prototype.toISOString = realIso;
+            const makePut = (offset, watched) => JSON.stringify({
+                authKey: authKey, collection: 'libraryItem', changes: [{
+                    _id: 'tt1001', name: 'Example Film', type: 'movie', poster: null, posterShape: 'poster', removed: false, temp: false,
+                    _ctime: '2026-01-01T00:00:00Z', _mtime: fixed, behaviorHints: hints,
+                    state: Object.assign({}, blank, { lastWatched: fixed, timeWatched: watched, timeOffset: offset,
+                        overallTimeWatched: watched, duration: 6000000, video_id: 'tt1001' })
+                }]
+            });
+            equal(bodies, [makePut(100000, 0), makePut(130000, 30000), makePut(130000, 30000)],
+                'older host without new fields sends byte-for-byte identical datastorePut bodies');
+        }, error => { Date.prototype.toISOString = realIso; throw error; });
+    });
+}
+
 export function runProgressContract() {
     return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps,
-        writesCreateMoveOrFail, finishedEpisodeAdvances]
+        writesCreateMoveOrFail, finishedEpisodeAdvances, reasonAndRuntimeTicks, olderHostCompatibility]
         .reduce((chain, run) => chain.then(() => run()), Promise.resolve());
 }
