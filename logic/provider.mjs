@@ -17,6 +17,8 @@ const addonNodes = 4000, addonBytes = 192 * 1024;
 const ticksPerMs = 10000, progressWriteMs = 60000, libraryTtlMs = 30000, catalogueTtlMs = 300000;
 // Companion probing stops well inside Spool's 15 s operation deadline.
 const inspectMs = 8000;
+// How far two readings of the server's clock for one play may lie apart, slow answers included.
+const lateSlackMs = 60000;
 const typeNouns = { movie: 'movies', series: 'series', channel: 'channels', tv: 'TV' };
 const typeWords = { movie: /\b(movies?|films?)\b/i, series: /\b(series|shows?|tv)\b/i, channel: /\bchannels?\b/i, tv: /\btv\b/i };
 function fail(code) { throw new Error(code); }
@@ -593,6 +595,8 @@ function time(value) {
     return Number.isFinite(parsed) ? parsed : 0;
 }
 function isoDate(value) { return time(value) ? value : undefined; }
+// A time by this device's clock as the server's, whose Date has whole seconds.
+function serverTime(deviceAt, now) { return now - Math.max(0, Math.floor((Date.now() - deviceAt) / 1000)) * 1000; }
 // On an episode list from the first add-on for its title: the add-ons it was chosen from. No WeakSet or WeakMap holds
 // this, because Qt 6.12's garbage collector leaves dead entries in both and the next lookup crashes.
 const ticksOrder = Symbol('ticksOrder');
@@ -1427,6 +1431,7 @@ export function createSource(configuration, sourceHost) {
     }
     // One write at a time per library entry. datastorePut replaces the whole entry and has no conditional variant,
     // so everything else a write needs is fetched first: nothing waits between reading the entry and writing it back.
+    // `marks`: the change ticks episodes, and is refused without their list, or with 'late' does what it can.
     function writeLibrary(itemId, host, create, change, deviceAt, marks) {
         const session = config.account;
         if (!session) fail('unsupported_capability');
@@ -1440,8 +1445,8 @@ export function createSource(configuration, sourceHost) {
             if (!marks || !target.video && target.season === undefined) return undefined;
             return starting.then(() => accountOrder.length || refresh(network(host)))
                 .then(() => meta({ itemId: key([target.type, target.id]) }, host, true)).then(value => { parent = value; }, error => {
-                    if (['metadata_unavailable', 'invalid_metadata'].includes(error.message)) fail('invalid_request');
-                    throw error;
+                    if (!['metadata_unavailable', 'invalid_metadata'].includes(error.message)) throw error;
+                    if (marks !== 'late') fail('invalid_request');
                 }).catch(step('lookup'));
         }).then(read).then(found => {
             if (found || !create) return found;
@@ -1450,8 +1455,7 @@ export function createSource(configuration, sourceHost) {
             active();
             const record = found || fresh;
             // The entry's own change date decides: lastWatched can be a release date ahead of it. HTTP Date has whole seconds.
-            if (!record || found && deviceAt !== undefined
-                && time(found._mtime) > clock.now - Math.max(0, Math.floor((Date.now() - deviceAt) / 1000)) * 1000) return undefined;
+            if (!record || found && deviceAt !== undefined && time(found._mtime) > serverTime(deviceAt, clock.now)) return undefined;
             if (![undefined, null, ''].includes(record.state.watched) && !decodeWatched(record.state.watched)) fail('invalid_request');
             const updated = JSON.parse(JSON.stringify(record)), now = new Date(clock.now).toISOString();
             if (!found) updated._ctime = now;
@@ -1459,7 +1463,7 @@ export function createSource(configuration, sourceHost) {
             const changed = change(updated, updated.state, target, now, !!found, parent);
             if (changed === false) return undefined;
             if (changed === 'settled') return found;
-            updated._mtime = now;
+            updated._mtime = typeof changed === 'number' ? new Date(changed).toISOString() : now;
             updated._ctime = fullDate(updated._ctime);
             updated.state.lastWatched = fullDate(updated.state.lastWatched);
             return apiCall(network(host), 'datastorePut', { authKey: session.authKey, collection: 'libraryItem', changes: [updated] })
@@ -1558,6 +1562,79 @@ export function createSource(configuration, sourceHost) {
         state.timeOffset = args.deviceAt === undefined && args.event === 'stop' && state.duration && position > state.duration * 0.9 ? 0 : position;
         if (record.temp && !milliseconds(state.timesWatched)) record.removed = true;
         if (record.removed) record.temp = true;
+    }
+    function markPlayed(record, state, target, value, now, episode) {
+        if (episode) {
+            // The place moves with a mark, or when its own episode is unmarked. Unmarking a season only takes ticks.
+            const { ids, videos, marked, parsed } = episode;
+            const current = marked.includes(state.video_id) && (value || !!target.video);
+            if (!value && !current && !marked.some(id => getWatched(parsed, ids, id))) fail('item_not_found');
+            state.watched = setWatched(state.watched, ids, marked, value, parsed);
+            if (!state.watched) fail('invalid_request');
+            if (!current) return;
+            const released = videos.get(marked[marked.length - 1]).released;
+            if (value && time(released) > time(state.lastWatched))
+                state.lastWatched = time(released) > time(now) ? now : released;
+        } else if (value) {
+            state.lastWatched = now;
+        }
+        // Marking a whole series counts it as watched and says nothing about the episode in progress.
+        const whole = !episode && record.type === 'series';
+        if (value) {
+            if (whole || !milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
+            if (!whole) state.flaggedWatched = 1;
+        } else {
+            if (!episode) state.timesWatched = 0;
+            state.timeWatched = state.flaggedWatched = 0;
+        }
+        if (value && episode && !live(record)) advanceSeries(state, episode, now);
+        else state.timeOffset = 0;
+    }
+    // One play made at `at`, on an entry last changed at `changed`. All it has to go by is the entry: a play sets lastWatched
+    // with the change date, an edit such as a mark or a removal leaves it behind.
+    function latePlay(record, state, play, at, changed, now, parent) {
+        const video = videoOf(record, play.target), marks = play.played && !!play.target.video, other = state.video_id !== video;
+        const byPlay = Math.abs(changed - time(state.lastWatched)) <= 10000 && !(record.removed && !record.temp);
+        let episode;
+        try { if (marks && parent) episode = episodeState(parent, state, play.target); } catch (error) {
+            if (error.message !== 'invalid_request') throw error;
+        }
+        const recorded = changed > at - lateSlackMs;
+        // It came before, and its answer was lost.
+        if (recorded && other && episode && getWatched(episode.parsed, episode.ids, video)) return 'applied';
+        // Its own stop is what changed the entry; at most the mark is missing.
+        const stopped = recorded && changed < at + lateSlackMs && byPlay && !other && Math.abs(milliseconds(state.timeOffset) - play.position) < 1000;
+        if (stopped && !play.played) return 'applied';
+        if (changed > at && !stopped) {
+            // After a later play of another episode the tick is missing because nobody told; after an edit it may have been taken.
+            if (!marks || !other || !byPlay) return 'superseded';
+            const raw = episode && setWatched(state.watched, episode.ids, episode.marked, true, episode.parsed);
+            if (!raw) return 'rejected';
+            state.watched = raw;
+            return 'ticked';
+        }
+        const date = new Date(at).toISOString();
+        playback(record, state, play.target, true, date, play, { position: play.position, playerDuration: play.duration, elapsed: 0 });
+        if (play.played && (episode || !marks)) markPlayed(record, state, play.target, true, now, episode);
+        state.lastWatched = date;
+        return 'moved';
+    }
+    // The late plays of one library entry, oldest first, in one write. It gets the date of the last play, as Stremio's apps
+    // date what they did offline: what happened after that, here or elsewhere, still counts as newer.
+    function latePlays(plays, host, results) {
+        const marked = plays.find(play => play.played && play.target.video);
+        return writeLibrary((marked || plays[0]).itemId, host, true, (record, state, target, now, exists, parent) => {
+            const found = exists ? time(record._mtime) : 0;
+            let changed = found, written = false;
+            plays.forEach(play => {
+                const at = serverTime(play.deviceAt, time(now)), result = latePlay(record, state, play, at, changed, now, parent);
+                if (result === 'moved') changed = Math.max(changed, at);
+                written = written || result === 'moved' || result === 'ticked';
+                results[play.index] = ['moved', 'ticked'].includes(result) ? 'applied' : result;
+            });
+            // Stremio's apps fetch an entry only when its date is a whole second later than theirs.
+            return written ? Math.max(changed, found && found + 1000) : 'settled';
+        }, undefined, marked && 'late');
     }
     // Ticks need the account's add-on order, so whatever shows or writes them waits until this has ended.
     const starting = !config.account ? Promise.resolve() : Promise.resolve().then(() => refresh(sourceHost)).catch(error => {
@@ -1850,34 +1927,42 @@ export function createSource(configuration, sourceHost) {
         },
         played: (args, host) => {
             if (typeof args.value !== 'boolean') fail('invalid_value');
-            return writeLibrary(args.itemId, host, args.value, (record, state, target, now, exists, parent) => {
-                const episode = parent && episodeState(parent, state, target);
-                if (episode) {
-                    // The place moves with a mark, or when its own episode is unmarked. Unmarking a season only takes ticks.
-                    const { ids, videos, marked, parsed } = episode;
-                    const current = marked.includes(state.video_id) && (args.value || !!target.video);
-                    if (!args.value && !current && !marked.some(id => getWatched(parsed, ids, id))) fail('item_not_found');
-                    state.watched = setWatched(state.watched, ids, marked, args.value, parsed);
-                    if (!state.watched) fail('invalid_request');
-                    if (!current) return;
-                    const released = videos.get(marked[marked.length - 1]).released;
-                    if (args.value && time(released) > time(state.lastWatched))
-                        state.lastWatched = time(released) > time(now) ? now : released;
-                } else if (args.value) {
-                    state.lastWatched = now;
-                }
-                // Marking a whole series counts it as watched and says nothing about the episode in progress.
-                const whole = !episode && record.type === 'series';
-                if (args.value) {
-                    if (whole || !milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
-                    if (!whole) state.flaggedWatched = 1;
-                } else {
-                    if (!episode) state.timesWatched = 0;
-                    state.timeWatched = state.flaggedWatched = 0;
-                }
-                if (args.value && episode && !live(record)) advanceSeries(state, episode, now);
-                else state.timeOffset = 0;
-            }, undefined, true).then(written => { if (!written) fail('item_not_found'); return {}; });
+            return writeLibrary(args.itemId, host, args.value, (record, state, target, now, exists, parent) =>
+                markPlayed(record, state, target, args.value, now, parent && episodeState(parent, state, target)),
+            undefined, true).then(written => { if (!written) fail('item_not_found'); return {}; });
+        },
+        pastPlays: (args, host) => {
+            const session = config.account, entries = new Map(), results = [];
+            if (!session) fail('unsupported_capability');
+            if (!Array.isArray(args.plays)) fail('invalid_request');
+            args.plays.forEach((play, index) => {
+                try {
+                    if (!Number.isSafeInteger(play.deviceAt) || play.deviceAt <= 0) fail('invalid_request');
+                    const target = libraryTarget(play.itemId), entry = key([target.type, target.id]);
+                    if (!entries.has(entry)) entries.set(entry, []);
+                    entries.get(entry).push({ index: index, itemId: play.itemId, target: target, deviceAt: play.deviceAt, played: play.played === true,
+                        position: positionMs(play.positionTicks), duration: play.runtimeTicks ? positionMs(play.runtimeTicks) : 0 });
+                } catch (_) { results[index] = 'rejected'; }
+            });
+            let failure;
+            const never = ['invalid_request', 'invalid_item_id', 'metadata_unavailable', 'invalid_metadata', 'http_400', 'http_413', 'http_422'];
+            // An operation has 15 seconds, so four entries at once. What is written before it fails is known when it comes again.
+            return pool(Array.from(entries.values()), 4, plays => {
+                // One add-on that does not answer stops only its own title.
+                if (failure && failure.step !== 'lookup') return undefined;
+                return Promise.resolve().then(() => {
+                    if (config.account !== session) fail('configuration_changed');
+                    return latePlays(plays, host, results);
+                }).catch(error => {
+                    if (never.includes(error.message)) plays.forEach(play => { results[play.index] = 'rejected'; });
+                    else if (!failure || failure.step === 'lookup') failure = error;
+                    if (error.message !== 'http_401' && !cancelled(error))
+                        log(host, 'warn', 'Stremio late play failed', defined({ code: error.message }, { step: error.step }));
+                });
+            }).then(() => {
+                if (failure) throw failure;
+                return { results: results };
+            });
         },
         // Stremio has no separate favourites: its library is the saved list, so favourite means in the library.
         favorite: (args, host) => {

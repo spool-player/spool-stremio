@@ -55,6 +55,24 @@ function addSecond(f, first, meta) {
     }));
     intercept(f, 'second.example/meta/', () => Promise.resolve({ status: 200, body: JSON.stringify({ meta: meta() }) }));
 }
+const minute = 60000;
+// A play made `ago` minutes ago, as Spool sends it: to the end, or left at `seconds`.
+const late = (f, n, ago, seconds) => ({ itemId: n ? ep(n) : movie, deviceAt: f.now - ago * minute,
+    positionTicks: String((seconds === undefined ? 2300 : seconds) * 10000000), runtimeTicks: '24000000000', played: seconds === undefined });
+const send = (f, plays, results) => f.source.pastPlays({ plays: plays }, f.host)
+    .then(reply => check(JSON.stringify(reply) === JSON.stringify({ results: results })));
+// The entry as another device left it `ago` minutes ago: playing `video` there, unless `state` says otherwise.
+function elsewhere(f, id, ago, video, state, entry) {
+    const at = new Date(f.now - ago * minute).toISOString();
+    Object.assign(f.library.find(x => x._id === id), { _mtime: at }, entry)
+        .state = Object.assign({}, f.library.find(x => x._id === id).state, { video_id: video, lastWatched: at }, state);
+}
+// Late plays of that many saved films.
+const films = (f, count) => Array.from({ length: count }, (_, i) => {
+    f.library.push(Object.assign({}, f.library[0], { _id: 'tt5' + i }));
+    return Object.assign(late(f, 0, 80 - i), { itemId: JSON.stringify(['movie', 'tt5' + i]) });
+});
+const agoOf = (f, value) => (f.now - Date.parse(value)) / minute;
 const richer = f => Object.assign({}, f.metas.tt2001, { videos: [special(1)].concat(f.metas.tt2001.videos) });
 const allowSecond = f => f.source.approveOrigin({ origin: 'https://second.example', purpose: 'connection' }, f.host);
 const cases = {
@@ -250,6 +268,157 @@ const cases = {
         return videos.concat(videos).reduce((chain, video, i) => chain.then(() => mark(f, i % 60 + 1))
             .then(() => f.source.episodes({ seriesId: show, limit: 60 }, f.host)), Promise.resolve())
             .then(page => check(page.items.every(row => row.played === true)));
+    },
+    // An evening offline, one episode after the other: one write, dated as the last play.
+    lateSeries(f) {
+        const plays = [late(f, 1, 90), late(f, 2, 50, 700)];
+        return send(f, plays, ['applied', 'applied']).then(() => {
+            const entry = series(f), state = entry.state;
+            check(f.puts.length === 1 && ticked(f) === 'tt2001:1:1' && state.video_id === 'tt2001:1:2' && f.saved() === 700000);
+            check(state.timesWatched === 1 && agoOf(f, state.lastWatched) === 50 && agoOf(f, entry._mtime) === 50);
+            // A later play that missed this batch is still newer than what the batch wrote.
+            return send(f, [late(f, 2, 20)], ['applied']);
+        }).then(() => check(ticked(f) === 'tt2001:1:1,tt2001:1:2' && agoOf(f, series(f)._mtime) === 20));
+    },
+    // Another device went on to a newer episode: the old one gets its tick, and the series stays where it is.
+    lateOld(f) {
+        elsewhere(f, 'tt2001', 10, 'tt2001:1:3', { timeOffset: 900000 });
+        const was = series(f);
+        return send(f, [late(f, 1, 90), late(f, 2, 60, 700)], ['applied', 'superseded']).then(() => {
+            const state = series(f).state;
+            check(f.puts.length === 1 && ticked(f) === 'tt2001:1:1' && state.video_id === 'tt2001:1:3' && f.saved() === 900000);
+            check(state.lastWatched === was.state.lastWatched && !state.timesWatched);
+            // Stremio's apps fetch an entry whose date is a second later. A newer edit of theirs must still win.
+            check(Date.parse(series(f)._mtime) === Date.parse(was._mtime) + 1000);
+            return send(f, [late(f, 2, 50)], ['applied']);
+        }).then(() => check(ticked(f) === 'tt2001:1:1,tt2001:1:2' && series(f).state.video_id === 'tt2001:1:3'));
+    },
+    lateFilm(f) {
+        elsewhere(f, 'tt1001', 10, 'tt1001', { timeOffset: 900000 });
+        return send(f, [late(f, 0, 90, 300)], ['superseded']).then(() => send(f, [late(f, 0, 10.5, 300)], ['superseded'])).then(() => send(f, [late(f, 0, 90)], ['superseded'])).then(() => {
+            check(!f.puts.length);
+            return send(f, [late(f, 0, 5, 1200)], ['applied']);
+        }).then(() => check(f.puts.length === 1 && f.saved() === 1200000 && agoOf(f, f.puts[0]._mtime) === 5))
+            .then(() => send(f, [late(f, 0, 2)], ['applied']))
+            .then(() => check(f.saved() === 0 && f.puts[1].state.timesWatched === 1 && agoOf(f, f.puts[1].state.lastWatched) === 2));
+    },
+    lateNewTitle(f) {
+        const plays = [Object.assign(late(f, 0, 30, 600), { itemId: JSON.stringify(['movie', 'tt1002']) }),
+            Object.assign(late(f, 0, 20), { itemId: JSON.stringify(['series', 'tt2002:1:1', 'tt2002']) })];
+        return send(f, plays, ['applied', 'applied']).then(() => {
+            const [film, other] = ['tt1002', 'tt2002'].map(id => f.library.find(entry => entry._id === id));
+            check(f.puts.length === 2 && film.state.timeOffset === 600000 && film.removed && film.temp && agoOf(f, film._mtime) === 30);
+            check(other.state.timesWatched === 1 && !!other.state.watched);
+        });
+    },
+    lateRemoved(f) {
+        elsewhere(f, 'tt2001', 10, 'tt2001:1:3', {}, { removed: true });
+        elsewhere(f, 'tt1001', 10, 'tt1001', {}, { removed: true });
+        return send(f, [late(f, 1, 90), late(f, 2, 80, 700), late(f, 0, 70), late(f, 0, 60, 300)],
+            ['superseded', 'superseded', 'superseded', 'superseded']).then(() => check(!f.puts.length));
+    },
+    // Marked unwatched since, whichever episode the series is at. An edit leaves lastWatched alone, a play does not.
+    lateUnmarked(f) {
+        elsewhere(f, 'tt2001', 10, 'tt2001:1:1', { timeOffset: 0, lastWatched: '2026-01-01T00:00:00Z' });
+        elsewhere(f, 'tt1001', 10, 'tt1001', { timeOffset: 0, lastWatched: '2026-01-01T00:00:00Z' });
+        return send(f, [late(f, 1, 90), late(f, 0, 80)], ['superseded', 'superseded']).then(() => {
+            elsewhere(f, 'tt2001', 10, 'tt2001:1:3', { timeOffset: 900000, lastWatched: new Date(f.now - 15 * minute).toISOString() });
+            return send(f, [late(f, 1, 90)], ['superseded']);
+        }).then(() => {
+            // Being watched again there: whether its tick was taken first, nothing says.
+            elsewhere(f, 'tt2001', 10, 'tt2001:1:1', { timeOffset: 300000 });
+            return send(f, [late(f, 1, 90)], ['superseded']);
+        }).then(() => check(!f.puts.length));
+    },
+    // The write arrived and its answer did not, so everything comes again, now with the server's clock read a second later.
+    lateTwice(f) {
+        const plays = [late(f, 0, 100), late(f, 1, 90), late(f, 2, 50)];
+        let lost = 2, second = 0;
+        const videos = f.metas.tt2001.videos;
+        videos[2].released = videos[1].released;
+        intercept(f, '/datastorePut', next => next().then(reply => { if (lost-- > 0) throw 'network_error'; return reply; }));
+        intercept(f, '/datastoreGet', next => next().then(reply => {
+            reply.headers.date = new Date(f.now + second).toUTCString();
+            return reply;
+        }));
+        const again = seconds => { second = seconds * 1000; return f.source.pastPlays({ plays: plays }, f.host); };
+        return rejects(again(0), 'network_error').then(() => again(2)).then(() => again(0)).then(() => again(-3)).then(reply => {
+            const state = series(f).state;
+            check(reply.results.length === 3 && ticked(f) === 'tt2001:1:1,tt2001:1:2');
+            check(state.video_id === 'tt2001:1:3' && state.timeOffset === 1 && state.timesWatched === 2);
+            check(f.library.find(entry => entry._id === 'tt1001').state.timesWatched === 1);
+        });
+    },
+    // The stop arrived and only the mark is missing: its date is before the entry's, which this very play made.
+    lateMark(f) {
+        const at = f.now - 2500, stop = n => report(f, 'stop', n, 2300, { deviceAt: at });
+        return stop(1).then(() => stop(0)).then(() => {
+            f.now += 3000;
+            return send(f, [1, 0].map(n => Object.assign(late(f, n, 0), { deviceAt: at })), ['applied', 'applied']);
+        }).then(() => {
+            check(ticked(f) === 'tt2001:1:1' && series(f).state.video_id === 'tt2001:1:2');
+            check(f.library.find(entry => entry._id === 'tt1001').state.timesWatched === 1);
+        });
+    },
+    // The stop arrived and its answer did not: there is nothing left to write.
+    lateStop(f) {
+        return report(f, 'stop', 1, 700, { deviceAt: f.now - 2500 }).then(() => send(f, [Object.assign(late(f, 1, 0, 700),
+            { deviceAt: f.now - 2500 })], ['applied'])).then(() => check(f.puts.length === 1));
+    },
+    lateUnusable(f) {
+        f.library.push({ _id: 'tt3001', name: 'Damaged', type: 'series', removed: false, temp: false, _mtime: '2026-01-01T00:00:00Z',
+            state: { watched: 'broken' } });
+        const bad = [{ itemId: 'nonsense' }, { itemId: JSON.stringify(['movie', 'tt9999']) }, { deviceAt: '1' }, { positionTicks: 'x' },
+            { itemId: JSON.stringify(['series', 'tt3001:1:1', 'tt3001']) }, { itemId: JSON.stringify([show, '1']) }]
+            .map(change => Object.assign(late(f, 0, 70), change));
+        return send(f, [late(f, 1, 90)].concat(bad, null, late(f, 0, 60, 300)),
+            ['applied'].concat(bad.map(() => 'rejected'), 'rejected', 'applied')).then(() => check(f.puts.length === 2 && ticked(f) === 'tt2001:1:1'));
+    },
+    // Where Spool cannot be sure of the episode list, the place is still saved, and an old play has nothing to give.
+    lateUntickable(f) {
+        let found = { id: 'tt2001', type: 'series', name: 'Without episodes' };
+        intercept(f, '/meta/', () => Promise.resolve({ status: 200, body: JSON.stringify({ meta: found }) }));
+        return send(f, [late(f, 1, 95)], ['applied']).then(() => { found = null; return send(f, [late(f, 1, 90)], ['applied']); }).then(() => check(f.saved() === 2300000 && !series(f).state.watched)).then(() => {
+            elsewhere(f, 'tt2001', 10, 'tt2001:1:3', { timeOffset: 900000 });
+            return send(f, [late(f, 1, 80)], ['rejected']);
+        }).then(() => check(f.puts.length === 2));
+    },
+    // Half of the batch is written when the server goes away. The rest follows with the next try, and nothing twice.
+    lateCut(f) {
+        const film = n => Object.assign(late(f, 0, 90 - n), { itemId: JSON.stringify(['movie', 'tt100' + n]) });
+        const plays = [late(f, 1, 95), film(1), film(2), film(3)], count = id => f.library.find(entry => entry._id === id).state.timesWatched;
+        let left = 2;
+        intercept(f, '/datastorePut', next => left-- > 0 ? next() : Promise.reject('network_error'));
+        return rejects(f.source.pastPlays({ plays: plays }, f.host), 'network_error').then(() => { check(f.puts.length === 2); left = 9; })
+            .then(() => f.source.pastPlays({ plays: plays }, f.host)).then(reply => {
+                check(reply.results.length === 4 && ticked(f) === 'tt2001:1:1' && series(f).state.timesWatched === 1);
+                check(['tt1001', 'tt1002', 'tt1003'].every(id => count(id) === 1));
+            });
+    },
+    // One add-on that does not answer keeps the others from being told, not from being saved.
+    lateLookup(f) {
+        intercept(f, '/meta/series/', () => Promise.reject('network_error'));
+        return rejects(f.source.pastPlays({ plays: [late(f, 1, 90)].concat(films(f, 6)) }, f.host), 'network_error')
+            .then(() => check(f.puts.length === 6));
+    },
+    // With the account itself out of reach there is no use in asking for every title.
+    lateAway(f) {
+        const plays = films(f, 12), before = f.requests.length;
+        f.failing = 'read';
+        return rejects(f.source.pastPlays({ plays: plays }, f.host), 'network_error').then(() => check(f.requests.length - before === 4));
+    },
+    lateAccount(f) {
+        intercept(f, '/login', () => answer({ authKey: 'fixture', user: { _id: 'another' } }));
+        let switched = false;
+        intercept(f, '/datastorePut', next => next().then(reply => {
+            if (!switched) f.source.finishSignIn();
+            switched = true;
+            return reply;
+        }));
+        // Some writes were on their way. What comes after them must not go to the other account.
+        return f.source.signIn({ email: 'fixture@example.invalid', password: 'fixture' }, f.host)
+            .then(() => rejects(f.source.pastPlays({ plays: films(f, 12) }, f.host), 'configuration_changed'))
+            .then(() => check(f.puts.length <= 4));
     },
     shift() {
         const ids = ['a', 'b', 'c', 'd'];
