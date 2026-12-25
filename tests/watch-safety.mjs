@@ -367,12 +367,16 @@ const cases = {
         const ahead = 180 * minute, plays = [late(f, 1, 90 - 180), late(f, 2, 60 - 180)], real = Date.now;
         f.metas.tt2001.videos[2].released = f.metas.tt2001.videos[1].released;
         Date.now = () => f.now + ahead;
-        return send(f, plays, ['applied', 'applied']).then(() => { Date.now = real; return send(f, plays, ['applied', 'applied']); }).then(() => {
+        return send(f, plays, ['applied', 'applied']).then(() => { Date.now = real; return send(f, plays, ['superseded', 'superseded']); }).then(() => {
             check(f.puts.length === 1 && series(f).state.timesWatched === 2 && series(f).state.video_id === 'tt2001:1:3');
             elsewhere(f, 'tt1001', 10, 'tt1001', { lastWatched: null }, { removed: true });
             return send(f, [late(f, 0, -120, 700)], ['superseded']);
         }).then(() => send(f, [Object.assign(late(f, 0, -120, 700), { itemId: JSON.stringify(['movie', 'tt1002']) })], ['applied']))
-            .then(() => check(f.puts.length === 2 && agoOf(f, f.puts[1]._mtime) === 0));
+            .then(() => check(f.puts.length === 2 && agoOf(f, f.puts[1]._mtime) === 0)).then(() => {
+                // Neither a tick for another episode, nor the end of the one whose place it happens to match.
+                elsewhere(f, 'tt2001', 10, 'tt2001:1:2', { timeOffset: 2300000, watched: null });
+                return send(f, [late(f, 1, -120), late(f, 2, -120)], ['superseded', 'superseded']);
+            }).then(() => check(f.puts.length === 2 && f.library.find(entry => entry._id === 'tt2001').state.timeOffset === 2300000));
     },
     // A tick dates the entry no later than now, so a stop that follows at once is still newer.
     lateNow(f) {

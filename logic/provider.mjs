@@ -1639,9 +1639,9 @@ export function createSource(configuration, sourceHost) {
             const found = exists ? time(record._mtime) : 0;
             let last = 0, written = false;
             plays.forEach(play => {
-                // A date still to come, from a clock put right since, is not certain either: the entry's own then stands.
-                const at = play.deviceAt > Date.now() + lateSlackMs ? found || time(now) : serverTime(play.deviceAt, time(now), Math.ceil);
-                const result = latePlay(record, state, play, at, found, now, parent);
+                // A date still to come, from a clock put right since, says nothing: it changes no entry the account has.
+                const ahead = exists && play.deviceAt > Date.now() + lateSlackMs, at = serverTime(play.deviceAt, time(now), Math.ceil);
+                const result = ahead ? 'superseded' : latePlay(record, state, play, at, found, now, parent);
                 if (result === 'moved') last = Math.max(last, at);
                 written = written || result === 'moved' || result === 'ticked';
                 results.push(['moved', 'ticked'].includes(result) ? 'applied' : result);
