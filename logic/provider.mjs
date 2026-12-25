@@ -1748,9 +1748,9 @@ export function createSource(configuration, sourceHost) {
                 attempt.saved = true;
                 return {};
             }, error => {
-                if (error.message === 'http_401' || cancelled(error)) throw error;
-                log(host, 'warn', 'Stremio progress write failed', defined({ code: error.message }, { step: error.step }));
-                return {};
+                if (error.message !== 'http_401' && !cancelled(error))
+                    log(host, 'warn', 'Stremio progress write failed', defined({ code: error.message }, { step: error.step }));
+                throw error;
             });
         },
         progress: (args, host) => {

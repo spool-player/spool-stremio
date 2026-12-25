@@ -150,11 +150,11 @@ function playingAgain() {
     }).then(sent => equal(sent, 0, 'and then waits another minute')));
 }
 
-// A failed pause write is logged once and tried again a minute later, not every report.
+// A failed pause write rejects so Spool can retry, logs once, and does not spam paused ticks inside a minute.
 function failedPauseRetries() {
     return scenario(f => f.report('start', 100).then(() => {
         f.failing = 'write';
-        return f.after(30, 'progress', 130, true);
+        return rejects(() => f.after(30, 'progress', 130, true), 'network_error');
     }).then(() => {
         equal(f.warnings(), [{ code: 'network_error', step: 'write' }], 'the failed pause write is logged with its step');
         let chain = Promise.resolve(0);
@@ -181,12 +181,12 @@ function startAndStop() {
     }));
 }
 
-// The warning names the request that failed, and never a URL, an id or the session.
+// The warning names the request that failed, rejects so Spool can retry, and never logs a URL, an id or the session.
 function warningSteps() {
     const cases = [{ failing: 'read', itemId: film }, { failing: 'lookup', itemId: unsaved }, { failing: 'write', itemId: film }];
     return cases.reduce((chain, entry) => chain.then(() => scenario(f => {
         f.failing = entry.failing;
-        return f.report('start', 100, undefined, entry.itemId).then(() => {
+        return rejects(() => f.report('start', 100, undefined, entry.itemId), 'network_error').then(() => {
             equal(f.warnings(), [{ code: 'network_error', step: entry.failing }], 'a failed ' + entry.failing + ' names its step');
             const logs = JSON.stringify(f.logs);
             ['https:', 'tt100', authKey].forEach(secret => equal(logs.indexOf(secret), -1, 'the warning leaves out ' + secret));

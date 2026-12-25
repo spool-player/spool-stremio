@@ -468,7 +468,8 @@ function writesReadServer() {
         entry('tt003').name = null;
         const writes = f.puts.length;
         return rejects(() => source.played({ itemId: JSON.stringify(['movie', 'tt003']), value: true }, f.host), 'library_item_unusable')
-            .then(() => source.report({ event: 'start', itemId: JSON.stringify(['movie', 'tt003']), positionTicks: '0' }, f.host))
+            .then(() => rejects(() => source.report({ event: 'start', itemId: JSON.stringify(['movie', 'tt003']), positionTicks: '0' }, f.host),
+                'library_item_unusable'))
             .then(() => equal(f.puts.length, writes, 'an entry Spool cannot read is never overwritten'));
     });
 }
