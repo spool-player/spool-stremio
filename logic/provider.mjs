@@ -835,7 +835,9 @@ export function createSource(configuration, sourceHost) {
         if (args.parentId && !selected.length) fail('catalog_unavailable');
         if (search && Array.isArray(args.includeItemTypes))
             selected = selected.filter(row => args.includeItemTypes.includes(seriesType(row.catalog.type)));
-        const limit = Math.max(1, bounded(args.limit, 100, 50));
+        if (search && Array.isArray(args.excludeItemTypes))
+            selected = selected.filter(row => !args.excludeItemTypes.includes(seriesType(row.catalog.type)));
+        const limit = Math.max(1, bounded(args.limit, search ? 301 : 100, 50));
         // A skip catalogue's cursor names the add-on's page (its skip) and how far into it the host has read.
         let index = 0, offset = 0, previous, within = 0;
         if (args.cursor !== undefined && args.cursor !== null) {

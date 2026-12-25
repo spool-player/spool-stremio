@@ -157,10 +157,13 @@ function searchItemTypesContract() {
     return Promise.resolve(source.search({ query: 'pilot', limit: 10, includeItemTypes: ['Episode'] }, f.host)).then(episodes => {
         equal([episodes.items, episodes.exhausted, f.requests.length], [[], true, 0],
             'episode search skips non-episode catalogues with zero HTTP calls');
-        return source.search({ query: 'pilot', limit: 10, includeItemTypes: ['Movie'] }, f.host);
+        return source.search({ query: 'pilot', limit: 10, excludeItemTypes: ['Movie'] }, f.host);
+    }).then(shows => {
+        equal(shows.items.map(entry => entry.title), ['Pilot Show'], 'excluded movies leave shows');
+        equal(paths(f, '/catalog/'), ['/catalog/series/shows/search=pilot.json'], 'film catalogue is not requested');
+        return source.search({ query: 'pilot', limit: 301, includeItemTypes: ['Movie'] }, f.host);
     }).then(movies => {
-        equal(movies.items.map(entry => entry.title), ['Pilot Film'], 'movie search hits only movie catalogues');
-        equal(paths(f, '/catalog/'), ['/catalog/movie/films/search=pilot.json'], 'series catalogue is not requested');
+        equal(movies.items.map(entry => entry.title), ['Pilot Film'], 'including movies skips shows');
     });
 }
 
