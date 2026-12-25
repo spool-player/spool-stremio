@@ -16,7 +16,8 @@ const metas = {
         { id: 'tt2001:1:3', season: 1, episode: 3, title: 'Three', released: '2099-01-01T00:00:00Z' }
     ] },
     tt2002: { id: 'tt2002', type: 'series', name: 'Example Unsaved Series', videos: [
-        { id: 'tt2002:1:1', season: 1, episode: 1, title: 'Pilot', released: '2025-01-01T00:00:00Z' }
+        { id: 'tt2002:1:1', season: 1, episode: 1, title: 'Pilot', released: '2025-01-01T00:00:00Z' },
+        { id: 'tt2002:0:1', season: 0, episode: 1, title: 'Special', released: '2025-01-02T00:00:00Z' }
     ] }
 };
 const blank = { lastWatched: null, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0, flaggedWatched: 0,
@@ -216,13 +217,13 @@ function writesCreateMoveOrFail() {
         return f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host);
     }).then(() => {
         const moved = f.puts[f.puts.length - 1];
-        equal([moved._id, moved.state.video_id, moved.state.flaggedWatched, moved.state.timeOffset],
-            ['tt2001', 'tt2001:1:1', 1, 0], 'played for another episode moves the series record');
+        equal([moved._id, moved.state.video_id, moved.state.timeOffset],
+            ['tt2001', 'tt2001:1:2', 1], 'played for another episode moves and advances the series record');
         const writes = f.puts.length;
         return rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9999']), positionTicks: '0' }, f.host), 'item_not_found')
-            .then(() => rejects(() => f.source.progress({ itemId: ep('tt2001', 2), positionTicks: '0' }, f.host), 'item_not_found'))
+            .then(() => rejects(() => f.source.progress({ itemId: ep('tt2001', 1), positionTicks: '0' }, f.host), 'item_not_found'))
             .then(() => rejects(() => f.source.played({ itemId: JSON.stringify(['movie', 'tt9999']), value: false }, f.host), 'item_not_found'))
-            .then(() => rejects(() => f.source.played({ itemId: ep('tt2001', 2), value: false }, f.host), 'item_not_found'))
+            .then(() => rejects(() => f.source.played({ itemId: ep('tt2001', 1), value: false }, f.host), 'item_not_found'))
             .then(() => rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9999']), positionTicks: seconds(60) }, f.host), 'metadata_unavailable'))
             .then(() => {
                 f.failing = 'lookup';
@@ -231,7 +232,33 @@ function writesCreateMoveOrFail() {
     }));
 }
 
+// S1: finishing an episode moves the series to the next released episode (not season 0) and lists it in nextUp, not resume.
+function finishedEpisodeAdvances() {
+    return scenario(f => f.report('start', 100, false, ep('tt2001', 1)).then(() => {
+        return f.after(20, 'stop', 2200, false, ep('tt2001', 1));
+    }).then(() => {
+        const put = f.puts[f.puts.length - 1];
+        equal([put._id, put.state.video_id, put.state.timeOffset, put.state.flaggedWatched],
+            ['tt2001', 'tt2001:1:2', 1, 0], 'stopping past 90% advances to episode 2 with timeOffset 1');
+        return Promise.all([f.source.resume({ limit: 10 }, f.host), f.source.nextUp({ limit: 10 }, f.host)]);
+    }).then(([resume, nextUp]) => {
+        equal(resume.items.map(entry => entry.id), [], 'advanced episode leaves resume');
+        equal(nextUp.items.map(entry => [entry.id, entry.resumeTicks]), [[ep('tt2001', 2), undefined]], 'advanced episode appears in nextUp');
+        // Episode 3 is unreleased (2099), so finishing episode 2 clears the position instead of advancing to it.
+        return f.report('start', 100, false, ep('tt2001', 2)).then(() => f.after(20, 'stop', 2200, false, ep('tt2001', 2)));
+    }).then(() => {
+        const put = f.puts[f.puts.length - 1];
+        equal([put.state.video_id, put.state.timeOffset], ['tt2001:1:2', 0], 'no released next episode clears position');
+        // Marking episode 1 watched also advances to episode 2.
+        return f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host);
+    }).then(() => {
+        const put = f.puts[f.puts.length - 1];
+        equal([put.state.video_id, put.state.timeOffset], ['tt2001:1:2', 1], 'marking an episode watched advances to the next episode');
+    }));
+}
+
 export function runProgressContract() {
-    return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps, writesCreateMoveOrFail]
+    return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps,
+        writesCreateMoveOrFail, finishedEpisodeAdvances]
         .reduce((chain, run) => chain.then(() => run()), Promise.resolve());
 }

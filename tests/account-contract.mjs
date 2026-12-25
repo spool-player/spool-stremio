@@ -413,8 +413,8 @@ function progressWrites() {
             item.state.watched], ['tt002', 'tt002:1:3', 0, 1000000, 10000, 'tt002:1:2:2:eJyTZwAAAEAAIA=='], 'next episode recorded on its series');
         const writes = f.puts.length;
         return source.played({ itemId: JSON.stringify(['series', 'tt002:1:2', 'tt002']), value: true }, f.host)
-            .then(() => equal([f.puts.length, last().state.video_id, last().state.flaggedWatched], [writes + 1, 'tt002:1:2', 1],
-                'marking another episode moves and writes the series record'));
+            .then(() => equal([f.puts.length, last().state.video_id, last().state.timeOffset], [writes + 1, 'tt002:1:3', 1],
+                'marking an episode watched advances the series to the next episode'));
     }).then(() => source.played({ itemId: episode, value: true }, f.host)).then(() => {
         equal([last().state.video_id, last().state.flaggedWatched, last().state.timeOffset], ['tt002:1:3', 1, 0], 'current episode marked watched');
         return source.report({ event: 'start', itemId: JSON.stringify(['movie', 'tt009']), positionTicks: '0' }, f.host);
