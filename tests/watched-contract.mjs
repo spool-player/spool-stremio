@@ -101,7 +101,11 @@ function shiftingAndDamage() {
     equal(trimmed.map(id => getWatched(shiftedLeft, trimmed, id)), [true, true, true, false],
         'shifted index at the new length is out of range');
     // Modifying one episode changes only that episode and updates the anchor to the last watched video.
-    equal(setWatched(base, withSpecial, 'tt2934286:1:6', true), null, 'never rewrite a shifted view');
+    // Written back after a special was added, every tick stays with its episode. Where episodes are gone, nothing is written.
+    const grown = setWatched(base, withSpecial, 'tt2934286:1:6', true);
+    equal([grown.split(':').slice(0, 4).join(':'), withSpecial.map(id => getWatched(parseWatched(grown, withSpecial), withSpecial, id))],
+        ['tt2934286:1:6:7', [false, true, true, true, true, true, true]], 'an added special keeps every tick');
+    equal(setWatched(base, trimmed, 'tt2934286:1:5', true), null, 'missing episodes are never written over');
     const exact = withSpecial.slice(1).concat(['tt2934286:1:7', 'tt2934286:1:8', 'tt2934286:1:9']);
     const marked = setWatched(base, exact, 'tt2934286:1:6', true);
     check(marked && marked.startsWith('tt2934286:1:6:6:'), 'marking ep 6 moves anchor to ep 6 at length 6');
@@ -139,6 +143,10 @@ function shiftingAndDamage() {
         { id: 's1e1', season: 1, episode: 1, released: '2025-01-01T00:00:00Z' }
     ];
     equal(sortedVideoIds(unsorted), ['s1e1', 's1e2', 's2e1'], 'videos sort by season, episode, released');
+    // Qt's sort does not keep the order of equal entries; Stremio's does.
+    const alike = Array.from({ length: 40 }, (_, i) => ({ id: 'v' + i, season: i % 3 ? 1 : 2, episode: 1 }));
+    equal(sortedVideoIds(alike), alike.filter(v => v.season === 1).concat(alike.filter(v => v.season === 2)).map(v => v.id),
+        'entries alike in season, episode and date keep the order of the list');
 }
 
 // End-to-end provider contract: S2 reading/writing bitfield, preserving current progress, never overwriting damaged bitfield, and S7 lastWatched.
@@ -235,16 +243,6 @@ function providerBitfieldAndS7() {
         const writes = puts.length;
         return rejects(() => source.played({ itemId: ep('tt9001', 2), value: true }, host), 'invalid_request')
             .then(() => equal(puts.length, writes, 'damaged bitfield is never overwritten'));
-    }).then(() => {
-        // More than 70% played, with a real delta and a dated stop.
-        library.find(record => record._id === 'tt2934286').state.timeWatched = 1700000;
-        const play = (event, ticks) => source.report({ event: event, itemId: ep('tt2934286', 7), deviceAt: Date.now(),
-            runtimeTicks: '24000000000', positionTicks: ticks }, host);
-        return play('start', '100000000').then(() => play('stop', '22000000000'));
-    }).then(() => {
-        const put = puts[puts.length - 1], ids = sortedVideoIds(seriesMeta.videos);
-        equal(ids.map(id => getWatched(parseWatched(put.state.watched, ids), ids, id)),
-            [true, true, true, true, true, true, true], 'stopping past 90% sets episode bit in watched');
     });
 }
 

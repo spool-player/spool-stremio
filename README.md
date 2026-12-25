@@ -37,7 +37,10 @@ catalogues are Home rows (`placement: "home"`, shown as libraries by Spool versi
 it), titled by catalogue and type, such as "Popular movies", with the add-on's name after it only
 when two rows would read alike. Continue Watching, progress, played and favourite (library
 membership) write back to the account, each from the entry as Stremio holds it at that moment.
-Played on an episode is recorded only for the series' current episode: Stremio's per-episode watched marks are not written. The add-on list refreshes when the account starts and when its settings open; add-ons on
+Playing saves the position. An episode played to its end, or an episode or season marked as played, is
+ticked in Stremio, and the series moves to its next episode. Nothing is ticked where the episode list
+lost episodes before the last tick, or where the account's first add-on for the title does not have it
+or still needs permission. The add-on list refreshes when the account starts and when its settings open; add-ons on
 a host the account has not granted wait for Spool's consent prompt, one per host: the account's settings
 allow them all in one step, and the stream picker asks for one a title needs right there, then lists its
 streams. A host the account counts as granted that Spool refuses (no grant on this device) puts its add-ons

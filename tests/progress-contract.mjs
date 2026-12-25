@@ -113,7 +113,7 @@ function pauseSavesAtOnce() {
         equal(f.saved(), 100000, 'start writes');
         return f.after(30, 'progress', 130, true);
     }).then(sent => {
-        equal([sent, f.puts.length, f.saved()], [3, 2, 130000], 'a pause 30 s after the last write saves its place at once');
+        equal([sent, f.puts.length, f.saved()], [2, 2, 130000], 'a pause 30 s after the last write saves its place at once');
         equal(f.puts[1].state.timeWatched, 30000, 'the 30 s played before the pause count as watched');
     }));
 }
@@ -133,7 +133,7 @@ function seekWhilePaused() {
     return scenario(f => f.report('start', 100).then(() => f.after(30, 'progress', 130, true)).then(() => {
         return f.after(5, 'progress', 400, true);
     }).then(sent => {
-        equal([sent, f.puts.length, f.saved()], [3, 3, 400000], 'a seek while paused saves the new place');
+        equal([sent, f.puts.length, f.saved()], [2, 3, 400000], 'a seek while paused saves the new place');
         return f.after(5, 'progress', 400, true);
     }).then(sent => equal(sent, 0, 'the new place is not rewritten')));
 }
@@ -147,7 +147,7 @@ function playingAgain() {
         equal([sent, f.puts.length], [[0, 0], 2], 'playing within a minute of the pause write sends nothing');
         return f.after(5, 'progress', 190);
     }).then(sent => {
-        equal([sent, f.puts.length, f.saved()], [3, 3, 190000], 'playing writes a minute after the pause write');
+        equal([sent, f.puts.length, f.saved()], [2, 3, 190000], 'playing writes a minute after the pause write');
         return f.after(5, 'progress', 195);
     }).then(sent => equal(sent, 0, 'and then waits another minute')));
 }
@@ -162,7 +162,7 @@ function failedPauseRetries() {
         f.failing = '';
         return f.after(5, 'progress', 130, true);
     }).then(sent => {
-        equal([sent, f.puts.length, f.saved()], [3, 2, 130000], 'the retry saves the pause');
+        equal([sent, f.puts.length, f.saved()], [2, 2, 130000], 'the retry saves the pause');
         return f.after(5, 'progress', 130, true);
     }).then(sent => equal(sent, 0, 'a saved pause stays quiet')));
 }
@@ -172,9 +172,9 @@ function startAndStop() {
     return scenario(f => f.report('start', 100).then(() => f.after(30, 'progress', 130, true)).then(() => {
         const writes = f.puts.length;
         return f.after(5, 'stop', 130, true).then(sent => {
-            equal([sent, f.puts.length - writes, f.saved()], [3, 1, 130000], 'stop while paused writes');
+            equal([sent, f.puts.length - writes, f.saved()], [2, 1, 130000], 'stop while paused writes');
             return f.after(5, 'start', 130);
-        }).then(sent => equal([sent, f.puts.length - writes], [3, 2], 'start writes'));
+        }).then(sent => equal([sent, f.puts.length - writes], [2, 2], 'start writes'));
     }));
 }
 
@@ -226,31 +226,21 @@ function conservativeWrites() {
     }));
 }
 
-// S1: finishing an episode moves the series to the next released episode (not season 0) and lists it in nextUp, not resume.
+// S1: an episode marked at its end moves the series to the next released episode (not season 0), listed in nextUp, not resume.
 function finishedEpisodeAdvances() {
-    return scenario(f => f.report('start', 100, false, ep('tt2001', 1), { deviceAt: f.now }).then(() => {
-        return f.after(20, 'stop', 2200, false, ep('tt2001', 1), { deviceAt: f.now + 20000 });
-    }).then(() => {
-        const put = f.puts[f.puts.length - 1];
-        equal([put._id, put.state.video_id, put.state.timeOffset, put.state.flaggedWatched],
-            ['tt2001', 'tt2001:1:2', 1, 0], 'stopping past 90% advances to episode 2 with timeOffset 1');
+    const finish = (f, n) => f.report('start', 100, false, ep('tt2001', n), { deviceAt: f.now })
+        .then(() => f.after(20, 'stop', 2200, false, ep('tt2001', n), { deviceAt: f.now + 20000 }))
+        .then(() => f.source.played({ itemId: ep('tt2001', n), value: true }, f.host)).then(() => f.puts[f.puts.length - 1]);
+    return scenario(f => finish(f, 1).then(put => {
+        equal([put._id, put.state.video_id, put.state.timeOffset, put.state.flaggedWatched, put.state.timesWatched],
+            ['tt2001', 'tt2001:1:2', 1, 0, 1], 'a finished episode advances to episode 2 with timeOffset 1');
         return Promise.all([f.source.resume({ limit: 10 }, f.host), f.source.nextUp({ limit: 10 }, f.host)]);
     }).then(([resume, nextUp]) => {
         equal(resume.items.map(entry => entry.id), [], 'advanced episode leaves resume');
         equal(nextUp.items.map(entry => [entry.id, entry.resumeTicks]), [[ep('tt2001', 2), undefined]], 'advanced episode appears in nextUp');
         // Episode 3 is unreleased (2099), so finishing episode 2 clears the position instead of advancing to it.
-        return f.report('start', 100, false, ep('tt2001', 2), { deviceAt: f.now, runtimeTicks: seconds(2400) })
-            .then(() => f.after(20, 'stop', 2200, false, ep('tt2001', 2), { deviceAt: f.now + 20000 }));
-    }).then(() => {
-        const put = f.puts[f.puts.length - 1];
-        equal([put.state.video_id, put.state.timeOffset], ['tt2001:1:2', 0], 'no released next episode clears position');
-        // Credits alone left episode 2 unticked. Marking episode 1 can advance to it.
-        return f.report('start', 100, false, ep('tt2001', 1), { deviceAt: f.now })
-            .then(() => f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host));
-    }).then(() => {
-        const put = f.puts[f.puts.length - 1];
-        equal([put.state.video_id, put.state.timeOffset], ['tt2001:1:2', 1], 'marking an episode watched advances to the next episode');
-    }));
+        return finish(f, 2);
+    }).then(put => equal([put.state.video_id, put.state.timeOffset], ['tt2001:1:2', 0], 'no released next episode clears position')));
 }
 
 // reason: pause, seek and stop write at once; repeated paused reports write nothing; S4: runtimeTicks fills missing duration.
@@ -260,12 +250,12 @@ function reasonAndRuntimeTicks() {
         // Playing seek inside the 60 s window writes immediately without inflating timeWatched.
         return f.after(10, 'progress', 500, false, film, { reason: 'seek' });
     }).then(sent => {
-        equal([sent, f.saved(), f.puts[f.puts.length - 1].state.timeWatched], [3, 500000, 0],
+        equal([sent, f.saved(), f.puts[f.puts.length - 1].state.timeWatched], [2, 500000, 0],
             'playing seek writes at once without counting jumped time as watched');
         // Pause right after seek (same second) still writes because playback transitioned to paused.
         return f.after(1, 'progress', 500, true, film, { reason: 'pause' });
     }).then(sent => {
-        equal(sent, 3, 'pause writes immediately on transition to paused');
+        equal(sent, 2, 'pause writes immediately on transition to paused');
         // Repeated paused reports (tick, volume, pause, unknown) write nothing.
         return f.after(10, 'progress', 500, true, film, { reason: 'tick' })
             .then(a => f.after(10, 'progress', 500, true, film, { reason: 'volume' }).then(b => [a, b]))

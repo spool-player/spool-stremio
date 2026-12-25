@@ -593,6 +593,13 @@ function time(value) {
     return Number.isFinite(parsed) ? parsed : 0;
 }
 function isoDate(value) { return time(value) ? value : undefined; }
+// Stremio's apps drop a whole title over one date that is not full RFC 3339, such as a bare day from an add-on.
+function fullDate(value) {
+    if (!value) return value;
+    const date = new Date(value);
+    if (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(value) && date.getUTCDate() === Number(value.slice(8, 10))) return value;
+    return isFinite(date) ? date.toISOString() : null;
+}
 function libraryRecord(value) {
     return object(value) && identifier(value._id) && value._id.length <= 512 && identifier(value.type) && value.type.length <= 64
         && typeof value.name === 'string' && object(value.state) ? value : undefined;
@@ -611,8 +618,10 @@ function blankState() {
     return { lastWatched: null, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0, flaggedWatched: 0,
         duration: 0, video_id: null, watched: null, noNotif: false };
 }
-function libraryTarget(itemId) {
-    const parts = unpack(itemId, 2);
+function libraryTarget(itemId, seasons) {
+    const parts = unpack(itemId, 2), series = seasons && parts[0][0] === '[' ? unpack(parts[0], 2) : [];
+    if (series.length === 2 && series[0] === 'series' && /^\d{1,9}$/.test(parts[1]))
+        return { id: series[1], type: 'series', season: Number(parts[1]) };
     const target = parts.length === 3 ? { id: parts[2], type: 'series', video: parts[1] } : { id: parts[1], type: parts[0] };
     if (!/^[a-z0-9_-]{1,64}$/i.test(target.type)) fail('invalid_item_id');
     return target;
@@ -653,7 +662,7 @@ export function createSource(configuration, sourceHost) {
         skipped: saved ? skippedList(stored.skipped) : [] };
     const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map(), catalogues = new Map();
     const writes = new Map(), reports = new Map(), primary = new WeakSet();
-    let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false;
+    let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false, accountOrder = [];
     let library = { account: null, items: undefined, fetched: 0, pending: undefined };
     function current(snapshot) {
         if (config !== snapshot) fail('configuration_changed');
@@ -887,7 +896,8 @@ export function createSource(configuration, sourceHost) {
                 return addonJson(network, candidates[index], 'meta', parts[0], parts[1], '', snapshot).then(response => {
                     if (response.meta === undefined || response.meta === null) return next(index + 1, failure);
                     if (item(response.meta, parts[0]) && response.meta.id === parts[1]) {
-                        if (!index) primary.add(response.meta);
+                        // Ticks count positions in the list of the first add-on for a title. One still waiting may be it.
+                        if (!index && !snapshot.pendingAddons.some(addon => supports(addon, 'meta', parts[0], parts[1]))) primary.add(response.meta);
                         return response.meta;
                     }
                     return next(index + 1, failure || 'invalid_metadata');
@@ -1225,6 +1235,7 @@ export function createSource(configuration, sourceHost) {
             .then(result => {
                 current(snapshot);
                 const found = collectionAddons(result);
+                accountOrder = found.addons.map(addon => addon.url);
                 const ready = found.addons.filter(addon => snapshot.approvedOrigins.includes(addonOrigin(addon)));
                 const pending = found.addons.filter(addon => ready.indexOf(addon) < 0);
                 if (JSON.stringify([ready, pending, found.skipped])
@@ -1338,11 +1349,11 @@ export function createSource(configuration, sourceHost) {
             return localPage(rows, args, row => libraryEntry(row.record));
         });
     }
+    // Stremio keeps the first of two entries with one id, and rejects a list with an entry that has none.
     function tickIds(parent) {
-        if (!parent || !primary.has(parent) || !Array.isArray(parent.videos) || parent.videos.length > maxEpisodes) return [];
-        const videos = episodesOf(parent);
-        if (videos.length !== parent.videos.length) return [];
-        return sortedVideoIds(videos);
+        if (!parent || !primary.has(parent) || !Array.isArray(parent.videos) || parent.videos.length > maxEpisodes
+            || !parent.videos.every(entry => object(entry) && identifier(entry.id))) return [];
+        return sortedVideoIds(episodesOf(parent));
     }
     function applyEpisodeState(result, record, videoId, watchedState, videoIds) {
         if (!record || record.type !== 'series') return result;
@@ -1378,12 +1389,11 @@ export function createSource(configuration, sourceHost) {
     // Played items join the account the way Stremio's player adds them: temporary, outside the library.
     function freshRecord(target, host) {
         return meta({ itemId: key([target.type, target.id]) }, host).then(value => {
-            const now = new Date().toISOString();
             let poster = null;
             try { poster = parseUrl(value.poster).url; } catch (_) { }
             return { _id: target.id, name: words(value.name) || words(value.title) || target.id, type: target.type, poster: poster,
                 posterShape: ['square', 'landscape', 'poster'].includes(value.posterShape) ? value.posterShape : 'poster',
-                removed: true, temp: true, _ctime: now, _mtime: now, state: blankState(),
+                removed: true, temp: true, state: blankState(),
                 behaviorHints: { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false } };
         });
     }
@@ -1408,59 +1418,48 @@ export function createSource(configuration, sourceHost) {
             throw error;
         };
     }
-    // One write at a time per library entry, each a full item as datastorePut replaces it.
-    function writeLibrary(itemId, host, create, change, needSeries, deviceAt) {
+    // One write at a time per library entry. datastorePut replaces the whole entry and has no conditional variant,
+    // so everything else a write needs is fetched first: nothing waits between reading the entry and writing it back.
+    function writeLibrary(itemId, host, create, change, deviceAt, marks) {
         const session = config.account;
         if (!session) fail('unsupported_capability');
-        const target = libraryTarget(itemId), clock = {};
+        const target = libraryTarget(itemId, marks), clock = {};
         const previous = writes.get(target.id) || Promise.resolve();
         const active = () => { if (config.account !== session) fail('configuration_changed'); };
         const read = () => { active(); return serverRecord(target, host, session, clock).catch(step('read')); };
-        let original, parent;
-        const next = previous.catch(() => {}).then(read).then(found => {
+        let fresh, parent;
+        const next = previous.catch(() => {}).then(() => {
             active();
-            original = found;
-            // Compare to the series before requesting metadata. HTTP Date has whole-second precision.
-            if (found && deviceAt !== undefined) {
-                const age = Math.max(0, Math.floor((Date.now() - deviceAt) / 1000));
-                if (Math.max(time(found._mtime), time(found.state.lastWatched)) > clock.now - age * 1000) return;
-            }
-            if (!found && !create) return;
-            if (!needSeries || !target.video) return found || freshRecord(target, host).catch(step('lookup'));
-            return meta({ itemId: key([target.type, target.id]) }, host, true).then(value => {
-                active();
-                parent = value;
-                return found || freshRecord(target, host);
-            }, error => {
+            if (!marks || !target.video && target.season === undefined) return undefined;
+            return meta({ itemId: key([target.type, target.id]) }, host, true).then(value => { parent = value; }, error => {
                 if (['metadata_unavailable', 'invalid_metadata'].includes(error.message)) fail('invalid_request');
                 throw error;
             }).catch(step('lookup'));
-        }).then(record => {
+        }).then(read).then(found => {
+            if (found || !create) return found;
+            return freshRecord(target, host).catch(step('lookup')).then(value => { fresh = value; return read(); });
+        }).then(found => {
             active();
-            if (!record) return undefined;
-            const raw = record.state.watched;
-            if (raw !== undefined && raw !== null && raw !== '' && !decodeWatched(raw)) fail('invalid_request');
+            const record = found || fresh;
+            // The entry's own change date decides: lastWatched can be a release date ahead of it. HTTP Date has whole seconds.
+            if (!record || found && deviceAt !== undefined
+                && time(found._mtime) > clock.now - Math.max(0, Math.floor((Date.now() - deviceAt) / 1000)) * 1000) return undefined;
+            if (record.state.watched && !decodeWatched(record.state.watched)) fail('invalid_request');
             const updated = JSON.parse(JSON.stringify(record)), now = new Date(clock.now).toISOString();
-            if (!original) updated._ctime = now;
+            if (!found) updated._ctime = now;
             updated.state = Object.assign(blankState(), updated.state);
-            const changed = change(updated, updated.state, target, parent, now, !!original);
+            const changed = change(updated, updated.state, target, now, !!found, parent);
             if (changed === false) return undefined;
-            if (changed === 'settled') return original;
+            if (changed === 'settled') return found;
             updated._mtime = now;
-            // datastorePut has no conditional variant. Never merge across an intervening edit.
-            return read().then(latest => {
-                active();
-                if (time(now) > clock.now || JSON.stringify(original) !== JSON.stringify(latest)) {
-                    if (deviceAt !== undefined) return latest;
-                    fail('conflict');
-                }
-                return apiCall(network(host), 'datastorePut', { authKey: session.authKey, collection: 'libraryItem', changes: [updated] })
-                    .then(reply => {
-                        if (!reply || reply.success !== true) fail('invalid_response');
-                        if (library.account === session && library.items) library.items.set(updated._id, updated);
-                        return updated;
-                    }).catch(step('write'));
-            });
+            updated._ctime = fullDate(updated._ctime);
+            updated.state.lastWatched = fullDate(updated.state.lastWatched);
+            return apiCall(network(host), 'datastorePut', { authKey: session.authKey, collection: 'libraryItem', changes: [updated] })
+                .then(reply => {
+                    if (!reply || reply.success !== true) fail('invalid_response');
+                    if (library.account === session && library.items) library.items.set(updated._id, updated);
+                    return updated;
+                }).catch(step('write'));
         });
         writes.set(target.id, next);
         const settle = () => { if (writes.get(target.id) === next) writes.delete(target.id); };
@@ -1511,26 +1510,17 @@ export function createSource(configuration, sourceHost) {
             return localPage(rows, args, row => resumeEntry(row.record, upcoming));
         });
     }
-    function episodeState(parent, state, id) {
-        const ids = tickIds(parent), index = ids.indexOf(id);
-        if (index < 0) fail('invalid_request');
+    // The episodes a mark covers, one or a season's, and the ticks as stored. Refused where either is unsure.
+    function episodeState(parent, state, target) {
+        const ids = tickIds(parent), videos = new Map(episodesOf(parent).map(entry => [entry.id, entry]));
+        const marked = ids.filter(id => target.video ? id === target.video : episodeNumber(videos.get(id).season) === target.season);
         const parsed = parseWatched(state.watched, ids);
-        const videos = new Map(parent.videos.map(v => [v.id, v]));
-        if (parsed.status === 'unreadable' || parsed.shifted || parent.videos.some(v => {
-            const numbers = /:(\d+):(\d+)$/.exec(v.id);
-            return numbers && (+numbers[1] !== episodeNumber(v.season) || +numbers[2] !== episodeNumber(v.episode));
-        })) fail('invalid_request');
-        return { ids: ids, index: index, parsed: parsed, videos: videos };
-    }
-    function markEpisode(state, episode, id, value) {
-        const raw = setWatched(state.watched, episode.ids, id, value, episode.parsed);
-        if (!raw) fail('invalid_request');
-        state.watched = raw;
-        episode.parsed.status = 'ok';
+        if (!marked.length || parsed.status === 'unreadable' || parsed.incomplete) fail('invalid_request');
+        return { ids: ids, videos: videos, marked: marked, parsed: parsed };
     }
     function advanceSeries(state, episode, now) {
         state.timeOffset = 0;
-        const { ids, index, parsed, videos } = episode;
+        const { ids, parsed, videos } = episode, index = ids.indexOf(state.video_id);
         const special = !episodeNumber(videos.get(ids[index]).season), cutoff = time(now);
         for (let i = index + 1; i < ids.length; ++i) {
             const next = videos.get(ids[i]);
@@ -1541,30 +1531,19 @@ export function createSource(configuration, sourceHost) {
             return;
         }
     }
-    function playback(record, state, target, parent, now, exists, args, attempt) {
-        const { position, playerDuration, elapsed } = attempt;
-        const video = videoOf(record, target), dated = args.deviceAt !== undefined;
-        if ((!dated || args.failed) && exists && target.video && video !== state.video_id) return 'settled';
+    // A report saves the place only. `played`, which Spool sends for every finished play, ticks and advances.
+    function playback(record, state, target, exists, now, args, attempt) {
+        const video = videoOf(record, target), position = attempt.position;
+        if (args.failed && exists && target.video && video !== state.video_id) return 'settled';
         state.lastWatched = now;
         if (!nextVideo(state, video) && args.reason !== 'seek') {
-            const delta = Math.min(Math.max(0, position - milliseconds(state.timeOffset)), elapsed);
+            const delta = Math.min(Math.max(0, position - milliseconds(state.timeOffset)), attempt.elapsed);
             state.timeWatched = milliseconds(state.timeWatched) + delta;
             state.overallTimeWatched = milliseconds(state.overallTimeWatched) + delta;
-            if (delta > 0) attempt.progressed = true;
         }
-        state.duration = playerDuration || milliseconds(state.duration) || runtimeOf(target);
-        const duration = state.duration, running = dated && !live(record) && !args.failed && args.transition !== 'restart'
-            && attempt.progressed && duration > 0;
-        const mark = running && !milliseconds(state.flaggedWatched) && state.timeWatched > duration * 0.7;
-        const credits = args.event === 'stop' && duration && position > duration * 0.9 && (running || !dated);
-        const episode = dated && target.video && (mark || credits) ? episodeState(parent, state, video) : null;
-        if (mark) {
-            state.flaggedWatched = 1;
-            state.timesWatched = milliseconds(state.timesWatched) + 1;
-            if (episode) markEpisode(state, episode, video, true);
-        }
-        if (credits && episode) advanceSeries(state, episode, now);
-        else state.timeOffset = credits ? 0 : position;
+        state.duration = attempt.playerDuration || milliseconds(state.duration) || runtimeOf(target);
+        // Spool up to 0.12, which sends no dates, relies on a stop in the credits to clear the place.
+        state.timeOffset = args.deviceAt === undefined && args.event === 'stop' && state.duration && position > state.duration * 0.9 ? 0 : position;
         if (record.temp && !milliseconds(state.timesWatched)) record.removed = true;
         if (record.removed) record.temp = true;
     }
@@ -1750,8 +1729,11 @@ export function createSource(configuration, sourceHost) {
                 if (!ready.length && !blocked.includes(origin)) fail('invalid_origin');
                 blocked = blocked.filter(value => value !== origin);
                 if (ready.length) {
+                    const addons = config.addons.concat(ready);
+                    // Back in the account's order at once: the first add-on for a title decides its ticks.
+                    if (accountOrder.length) addons.sort((a, b) => accountOrder.indexOf(a.url) - accountOrder.indexOf(b.url));
                     config = Object.assign({}, config, { approvedOrigins: unique(config.approvedOrigins.concat(origin)),
-                        addons: config.addons.concat(ready), pendingAddons: config.pendingAddons.filter(addon => ready.indexOf(addon) < 0) });
+                        addons: addons, pendingAddons: config.pendingAddons.filter(addon => ready.indexOf(addon) < 0) });
                     reset();
                     announce();
                     return {};
@@ -1824,14 +1806,12 @@ export function createSource(configuration, sourceHost) {
             if (args.event === 'progress' && !progressDue(last, position, args.paused === true, args.reason, now)) return {};
             const elapsed = last && args.event !== 'start' ? Math.max(0, now - last.at + 5000) : 0;
             const attempt = { at: now, position: position, playerDuration: playerDuration, elapsed: elapsed,
-                paused: args.paused === true, saved: false, session: config.account, play: args.playSessionId,
-                progressed: !!last && last.progressed && args.event !== 'start' && args.reason !== 'seek' };
+                paused: args.paused === true, saved: false, session: config.account, play: args.playSessionId };
             reports.delete(args.itemId);
             if (args.event !== 'stop') reports.set(args.itemId, attempt);
             if (reports.size > 64) reports.delete(reports.keys().next().value);
-            return writeLibrary(args.itemId, host, true, (record, state, item, parent, date, exists) =>
-                playback(record, state, item, parent, date, exists, args, attempt),
-                !!args.deviceAt && !args.failed && args.event !== 'start', args.deviceAt).then(() => {
+            return writeLibrary(args.itemId, host, true, (record, state, target, date, exists) =>
+                playback(record, state, target, exists, date, args, attempt), args.deviceAt).then(() => {
                 attempt.saved = true;
                 return {};
             }, error => {
@@ -1842,10 +1822,10 @@ export function createSource(configuration, sourceHost) {
         },
         progress: (args, host) => {
             const position = positionMs(args.positionTicks);
-            return writeLibrary(args.itemId, host, position > 0, (record, state, target, parent, now, exists) => {
+            return writeLibrary(args.itemId, host, position > 0, (record, state, target, now, exists) => {
                 const other = target.video && state.video_id !== target.video;
                 if (!position && other) fail('item_not_found');
-                if (position && exists && (record.removed || other)) return 'settled';
+                if (position && exists && (record.removed && !record.temp || other)) return 'settled';
                 if (!exists) {
                     nextVideo(state, videoOf(record, target));
                     state.duration = runtimeOf(target);
@@ -1856,27 +1836,32 @@ export function createSource(configuration, sourceHost) {
         },
         played: (args, host) => {
             if (typeof args.value !== 'boolean') fail('invalid_value');
-            return writeLibrary(args.itemId, host, args.value, (record, state, target, parent, now) => {
-                let episode;
-                if (target.video) {
-                    episode = episodeState(parent, state, target.video);
-                    if (!args.value && state.video_id !== target.video && !watchedAt(episode.parsed, episode.index))
-                        fail('item_not_found');
-                    markEpisode(state, episode, target.video, args.value);
-                    if (state.video_id !== target.video) return;
-                    const released = episode.videos.get(target.video).released;
+            return writeLibrary(args.itemId, host, args.value, (record, state, target, now, exists, parent) => {
+                const episode = parent && episodeState(parent, state, target);
+                if (episode) {
+                    const { ids, videos, marked, parsed } = episode, current = marked.includes(state.video_id);
+                    if (!args.value && !current && !marked.some(id => getWatched(parsed, ids, id))) fail('item_not_found');
+                    state.watched = setWatched(state.watched, ids, marked, args.value, parsed);
+                    if (!state.watched) fail('invalid_request');
+                    if (!current) return;
+                    const released = videos.get(marked[marked.length - 1]).released;
                     if (args.value && time(released) > time(state.lastWatched))
                         state.lastWatched = time(released) > time(now) ? now : released;
                 } else if (args.value) {
                     state.lastWatched = now;
                 }
-                if (args.value && !milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
-                if (!args.value && !target.video) state.timesWatched = 0;
-                if (!args.value) state.timeWatched = 0;
-                state.flaggedWatched = args.value ? 1 : 0;
+                // Marking a whole series counts it as watched and says nothing about the episode in progress.
+                const whole = !episode && record.type === 'series';
+                if (args.value) {
+                    if (whole || !milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
+                    if (!whole) state.flaggedWatched = 1;
+                } else {
+                    if (!episode) state.timesWatched = 0;
+                    state.timeWatched = state.flaggedWatched = 0;
+                }
                 if (args.value && episode && !live(record)) advanceSeries(state, episode, now);
                 else state.timeOffset = 0;
-            }, true).then(written => { if (!written) fail('item_not_found'); return {}; });
+            }, undefined, true).then(written => { if (!written) fail('item_not_found'); return {}; });
         },
         // Stremio has no separate favourites: its library is the saved list, so favourite means in the library.
         favorite: (args, host) => {
@@ -1897,10 +1882,13 @@ export function createSource(configuration, sourceHost) {
             // Replay compares these rows against the queued play. Never substitute an unknown state.
             const snapshot = config.account ? libraryItems(host, true) : Promise.resolve();
             return snapshot.then(items => {
-                const rows = []; let chain = Promise.resolve();
-                (args.ids || []).forEach(id => {
+                const rows = [], ids = args.ids || []; let chain = Promise.resolve();
+                ids.forEach(id => {
                     chain = chain.then(() => detail({ itemId: id }, host)).then(value => withLibrary(value, id, host, items))
-                        .then(value => rows.push(value));
+                        .then(value => rows.push(value), error => {
+                            // One title no add-on knows is left out of a batch, not the batch with it.
+                            if (ids.length < 2 || !['metadata_unavailable', 'invalid_metadata'].includes(error.message)) throw error;
+                        });
                 });
                 return chain.then(() => ({ items: rows, cursor: null, exhausted: true }));
             });

@@ -95,8 +95,10 @@ function zlibInflate(bytes) {
 const num = v => (typeof v === 'string' && /^\d+$/.test(v) && (v = Number(v)), Number.isSafeInteger(v) && v >= 0 ? v : -Infinity);
 const relMs = v => { const ms = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isFinite(ms) ? ms : -Infinity; };
 export const maxEpisodes = 10000;
-export const sortedVideoIds = videos => (Array.isArray(videos) && videos.length <= maxEpisodes ? videos.slice() : []).sort((a, b) => (num(a.season) - num(b.season))
-    || (num(a.episode) - num(b.episode)) || (relMs(a.released) - relMs(b.released)) || 0).map(v => v.id);
+// Entries alike in all three keep the order of the list, as in Stremio. Qt's sort alone does not keep it.
+export const sortedVideoIds = videos => (Array.isArray(videos) && videos.length <= maxEpisodes ? videos.map((v, at) => ({ v, at })) : [])
+    .sort((a, b) => (num(a.v.season) - num(b.v.season)) || (num(a.v.episode) - num(b.v.episode))
+        || (relMs(a.v.released) - relMs(b.v.released)) || a.at - b.at).map(row => row.v.id);
 const unknown = { status: 'unreadable' };
 function lastSet(bytes) {
     for (let i = bytes.length - 1; i >= 0; --i)
@@ -121,14 +123,15 @@ export function parseWatched(raw, ids) {
     const decoded = decodeWatched(raw);
     if (!decoded) return unknown;
     const { old, anchor, last } = decoded, idx = ids.indexOf(anchor);
-    if (idx < 0 && !(last < 0 && anchor === 'undefined' && !old.length)) return unknown;
+    if (idx < 0 && last >= 0) return unknown;
     const bytes = new Uint8Array(n), offset = last < 0 ? 0 : last - idx;
-    // Core bounds both indices by the new list length. A shifted view is display-only.
+    // As Stremio does: ticks follow the last ticked episode (the anchor), both indices within the new list's length.
     for (let i = 0; i < ids.length; ++i) {
         const j = i + offset;
         if (j >= 0 && j < ids.length && (old[j >> 3] & (1 << (j & 7)))) bytes[i >> 3] |= 1 << (i & 7);
     }
-    return { status: 'ok', bytes: bytes, shifted: offset !== 0 || old.length > n || (last < 0 && idx > 0) };
+    // Episodes added before the anchor lose no tick. Where some are gone, writing this view would drop theirs.
+    return { status: 'ok', bytes: bytes, incomplete: offset > 0 };
 }
 export function watchedAt(p, i) {
     if (!p || p.status !== 'ok') return undefined;
@@ -138,13 +141,16 @@ export function getWatched(p, ids, id) {
     const i = ids.indexOf(id);
     return i < 0 ? undefined : watchedAt(p, i);
 }
-export function setWatched(raw, ids, id, value, parsed) {
-    const p = parsed || parseWatched(raw, ids);
-    if (p.status === 'unreadable' || p.shifted) return null;
-    const i = ids.indexOf(id);
-    if (i < 0) return null;
-    if (value) p.bytes[i >> 3] |= 1 << (i & 7);
-    else p.bytes[i >> 3] &= ~(1 << (i & 7));
+// `marked` is one episode ID or a list of them.
+export function setWatched(raw, ids, marked, value, parsed) {
+    const p = parsed || parseWatched(raw, ids), wanted = new Set([].concat(marked));
+    if (p.status === 'unreadable' || p.incomplete || !ids.some(id => wanted.has(id))) return null;
+    ids.forEach((id, i) => {
+        if (!wanted.has(id)) return;
+        if (value) p.bytes[i >> 3] |= 1 << (i & 7);
+        else p.bytes[i >> 3] &= ~(1 << (i & 7));
+    });
+    p.status = 'ok';
     const last = Math.max(0, lastSet(p.bytes));
     if (ids[last].length > maxChars) return null;
     const result = ids[last] + ':' + (last + 1) + ':' + encodeBase64(zlibStore(p.bytes));

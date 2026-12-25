@@ -439,7 +439,7 @@ function progressWrites() {
             .then(() => equal([f.puts.length, f.events.length], [writes, events], 'unchanged state is not rewritten or announced'));
     }).then(() => source.browse({ parentId: libraryId, limit: 10, sortBy: 'SortName' }, f.host)).then(result => {
         equal(result.items.map(entry => JSON.parse(entry.id)[1]), ['tt002', 'tt001', 'tt009'], 'library reflects writes');
-        return rejects(() => source.played({ itemId: JSON.stringify([show, '1']), value: true }, f.host), 'invalid_item_id');
+        return rejects(() => source.played({ itemId: JSON.stringify([film, '1']), value: true }, f.host), 'invalid_item_id');
     }).then(() => rejects(() => source.report({ event: 'progress', itemId: film, positionTicks: '-1' }, f.host), 'invalid_position'))
         .then(() => { Date.now = realNow; }, error => { Date.now = realNow; throw error; });
 }

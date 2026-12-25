@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 import { fixture } from './progress-contract.mjs';
-import { parseWatched, setWatched } from '../logic/watched.mjs';
+import { getWatched, parseWatched, setWatched, sortedVideoIds } from '../logic/watched.mjs';
 
 const show = JSON.stringify(['series', 'tt2001']), movie = JSON.stringify(['movie', 'tt1001']);
 const ep = n => JSON.stringify(['series', 'tt2001:1:' + n, 'tt2001']);
@@ -17,31 +17,51 @@ function intercept(f, part, handler) {
     f.host.http = (url, opts) => url.includes(part) ? handler(() => http(url, opts), opts) : http(url, opts);
 }
 function answer(result) { return Promise.resolve({ status: 200, body: JSON.stringify({ result: result }) }); }
-function holdMeta(f, action) {
-    let resume, entered;
+// Starts a write, holds its first request to `part`, runs `action`, then lets the write go on.
+function hold(f, part, write, action) {
+    let resume, entered, held = false;
     const wait = new Promise(resolve => { resume = resolve; });
     const loading = new Promise(resolve => { entered = resolve; });
-    intercept(f, '/meta/', next => { entered(); return wait.then(next); });
-    const pending = report(f, 'stop', 1, 100);
+    intercept(f, part, next => {
+        if (held) return next();
+        held = true;
+        entered();
+        return wait.then(next);
+    });
+    const pending = write();
     return loading.then(action).then(() => { resume(); return pending; });
 }
+const ids = f => sortedVideoIds(f.metas.tt2001.videos);
+// The episodes Stremio shows as watched, from the entry as Spool left it.
+function ticked(f) {
+    const parsed = parseWatched(series(f).state.watched, ids(f));
+    return ids(f).filter(id => getWatched(parsed, ids(f), id)).join();
+}
+const special = n => ({ id: 'tt2001:0:' + n, season: 0, episode: n, released: '2025-01-0' + n + 'T00:00:00Z' });
+// Adds an add-on on a host the account has not allowed yet, first or last in the account's order.
+function addSecond(f, first, meta) {
+    intercept(f, '/addonCollectionGet', next => next().then(response => {
+        const addons = JSON.parse(response.body).result.addons;
+        addons[first ? 'unshift' : 'push']({ transportUrl: 'https://second.example/manifest.json',
+            manifest: Object.assign({}, addons[0].manifest, { id: 'example.second' }) });
+        return answer({ addons: addons });
+    }));
+    intercept(f, 'second.example/meta/', () => Promise.resolve({ status: 200, body: JSON.stringify({ meta: meta() }) }));
+    return f.source.refreshAccount({}, f.host);
+}
+const allowSecond = f => f.source.approveOrigin({ origin: 'https://second.example', purpose: 'connection' }, f.host);
 const cases = {
     account(f) {
         intercept(f, '/login', () => answer({ authKey: 'fixture', user: { _id: 'another' } }));
-        return rejects(holdMeta(f, () => f.source.signIn({ email: 'fixture@example.invalid', password: 'fixture' }, f.host)
+        return rejects(hold(f, '/meta/', () => mark(f, 1), () => f.source.signIn({ email: 'fixture@example.invalid', password: 'fixture' }, f.host)
             .then(() => f.source.finishSignIn())), 'configuration_changed').then(() => check(!f.puts.length));
     },
     signOut(f) {
         intercept(f, '/logout', () => answer({ success: true }));
-        return rejects(holdMeta(f, () => f.source.signOut({}, f.host)), 'configuration_changed').then(() => check(!f.puts.length));
+        return rejects(hold(f, '/datastoreGet', () => report(f, 'stop', 1, 100), () => f.source.signOut({}, f.host)), 'configuration_changed').then(() => check(!f.puts.length));
     },
     stale(f) {
         series(f)._mtime = new Date(f.now - 10000).toISOString();
-        return report(f, 'stop', 2, 30, { deviceAt: f.now - 60000 }).then(() => check(!f.puts.length));
-    },
-    staleWithoutMetadata(f) {
-        series(f)._mtime = new Date(f.now - 10000).toISOString();
-        f.failing = 'lookup';
         return report(f, 'stop', 2, 30, { deviceAt: f.now - 60000 }).then(() => check(!f.puts.length));
     },
     undated(f) {
@@ -50,7 +70,7 @@ const cases = {
     },
     order(f) {
         let later;
-        return holdMeta(f, () => {
+        return hold(f, '/datastoreGet', () => report(f, 'stop', 1, 100), () => {
             later = f.source.progress({ itemId: ep(1), positionTicks: '5000000000' }, f.host);
             // Give an unqueued progress write enough time to overtake the stop.
             let turn = Promise.resolve();
@@ -58,13 +78,119 @@ const cases = {
             return turn;
         }).then(() => later).then(() => check(f.saved() === 500000));
     },
-    concurrent(f) {
-        let first = true;
-        intercept(f, '/datastoreGet', next => next().then(result => {
-            if (first) { first = false; series(f).removed = true; series(f).extra = 'changed'; }
-            return result;
-        }));
-        return report(f, 'start', 1, 400).then(() => check(!f.puts.length && series(f).removed));
+    // Another app adds the title while Spool looks up its details: that entry is updated, never replaced.
+    elsewhere(f) {
+        const added = { _id: 'tt1002', name: 'Added elsewhere', type: 'movie', removed: false, temp: false, _mtime: '2026-01-01T00:00:00Z',
+            state: { timesWatched: 3 } };
+        return hold(f, '/meta/', () => f.source.progress({ itemId: JSON.stringify(['movie', 'tt1002']), positionTicks: '800000000' }, f.host),
+            () => { f.library.push(added); }).then(() => {
+            const put = f.puts[0];
+            check(put.name === added.name && put.state.timesWatched === 3 && !put.removed && put.state.timeOffset === 80000);
+        });
+    },
+    // A report saves the place and nothing else, whatever the add-ons answer. `played` ticks and advances.
+    position(f) {
+        f.failing = 'lookup';
+        series(f).state.timeWatched = 1700000;
+        return report(f, 'start', 1, 2000).then(() => { f.now += 60000; return report(f, 'progress', 1, 2060); })
+            .then(() => { f.now += 60000; return report(f, 'stop', 1, 2280); }).then(() => {
+                const state = series(f).state;
+                check(!f.requests.includes('meta') && f.puts.length === 3 && f.saved() === 2280000);
+                check(state.video_id === 'tt2001:1:1' && !state.watched && !state.flaggedWatched && !state.timesWatched);
+            });
+    },
+    // Spool up to 0.12 sends no dates. Its reports still move the series to the episode being played.
+    olderHost(f) {
+        return f.report('start', 100, false, ep(2)).then(() => check(series(f).state.video_id === 'tt2001:1:2' && f.saved() === 100000))
+            .then(() => f.report('stop', 2200, false, ep(2), { runtimeTicks: '24000000000' }))
+            .then(() => check(!series(f).state.watched && series(f).state.video_id === 'tt2001:1:2' && f.saved() === 0));
+    },
+    // Stremio's apps drop the whole title over one date that is not full RFC 3339.
+    dates(f) {
+        const full = value => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(value);
+        const expected = { '2025-01-08': '2025-01-08', '2025-02-30T00:00:00Z': '2025-03-02', '2025-01-08T01:00:00+02:00': '2025-01-07' };
+        return Object.keys(expected).reduce((chain, day) => chain.then(() => fixture()).then(g => {
+            g.metas.tt2001.videos[0].released = day;
+            series(g)._ctime = day;
+            return mark(g, 1).then(() => {
+                const put = series(g);
+                [put._ctime, put.state.lastWatched].forEach(value => check(full(value) && value.startsWith(expected[day])));
+                put.state.lastWatched = day;
+                return report(g, 'start', 0, 1).then(() => g.source.progress({ itemId: ep(2), positionTicks: '10000000' }, g.host));
+            }).then(() => {
+                series(g).state.lastWatched = day;
+                return mark(g, 1);
+            }).then(() => check(full(series(g).state.lastWatched)));
+        }), Promise.resolve());
+    },
+    // Episodes added before the last ticked one move every tick along with its episode, as Stremio reads the entry.
+    specialAdded(f) {
+        const videos = f.metas.tt2001.videos;
+        videos.push(special(1));
+        series(f).state.watched = setWatched(null, ids(f), 'tt2001:1:1', true);
+        videos.push(special(2), special(3));
+        return mark(f, 2).then(() => {
+            check(ticked(f) === 'tt2001:1:1,tt2001:1:2' && series(f).state.watched.startsWith('tt2001:1:2:5:'));
+            return mark(f, 1, false);
+        }).then(() => check(ticked(f) === 'tt2001:1:2'));
+    },
+    // Episodes gone from before it would take ticks with them, so nothing is marked. The position still saves.
+    specialGone(f) {
+        const videos = f.metas.tt2001.videos;
+        videos.push(special(1), special(2));
+        const raw = series(f).state.watched = setWatched(setWatched(null, ids(f), 'tt2001:0:1', true), ids(f), 'tt2001:1:1', true);
+        videos.splice(3, 1);
+        return rejects(mark(f, 2), 'invalid_request').then(() => check(!f.puts.length)).then(() => report(f, 'stop', 1, 100))
+            .then(() => check(f.saved() === 100000 && series(f).state.watched === raw));
+    },
+    // With nothing ticked there is nothing to lose, wherever the last ticked episode went.
+    nothingTicked(f) {
+        series(f).state.watched = setWatched(setWatched(null, ['gone'], 'gone', true), ['gone'], 'gone', false);
+        return mark(f, 2).then(() => check(ticked(f) === 'tt2001:1:2'));
+    },
+    season(f) {
+        const videos = f.metas.tt2001.videos, season = JSON.stringify([show, '1']);
+        const played = value => f.source.played({ itemId: season, value: value }, f.host);
+        videos[2].released = videos[1].released;
+        videos.push(special(1), { id: 'tt2001:2:1', season: 2, episode: 1, released: '2025-02-01T00:00:00Z' });
+        return rejects(f.source.played({ itemId: JSON.stringify([show, '7']), value: true }, f.host), 'invalid_request')
+            .then(() => played(true)).then(() => {
+                check(f.puts.length === 1 && ticked(f) === 'tt2001:1:1,tt2001:1:2,tt2001:1:3');
+                check(series(f).state.video_id === 'tt2001:2:1' && f.saved() === 1);
+                return played(false);
+            }).then(() => check(f.puts.length === 2 && ticked(f) === '' && series(f).state.video_id === 'tt2001:2:1' && f.saved() === 1))
+            .then(() => rejects(played(false), 'item_not_found'));
+    },
+    // Marking the whole series says nothing about the episode in progress.
+    wholeSeries(f) {
+        return f.source.played({ itemId: show, value: true }, f.host).then(() => {
+            const state = series(f).state;
+            check(state.timesWatched === 1 && !state.flaggedWatched && !state.watched && state.timeOffset === 0);
+        });
+    },
+    // One title no add-on knows is left out; the rest of the batch still answers.
+    batch(f) {
+        const movies = ['tt1002', 'tt9999', 'tt1003'].map(id => JSON.stringify(['movie', id]));
+        return f.source.items({ ids: movies.concat(ep(1)) }, f.host)
+            .then(page => check(page.items.map(row => row.id).join() === [movies[0], movies[2], ep(1)].join()));
+    },
+    // A title played but never added is temporary, not removed by hand.
+    temporary(f) {
+        Object.assign(series(f), { removed: true, temp: true });
+        return f.source.progress({ itemId: ep(1), positionTicks: '8000000000' }, f.host)
+            .then(() => check(f.saved() === 800000 && series(f).removed && series(f).temp));
+    },
+    // Marking a future episode in Stremio sets lastWatched to its release date.
+    futureRelease(f) {
+        series(f).state.lastWatched = new Date(f.now + 28 * 86400000).toISOString();
+        return report(f, 'stop', 1, 100).then(() => check(f.saved() === 100000));
+    },
+    // Ticks count positions in the list of the account's first add-on for the title, which may still wait for permission.
+    waiting(f) {
+        const richer = Object.assign({}, f.metas.tt2001, { videos: [special(1)].concat(f.metas.tt2001.videos) });
+        return addSecond(f, true, () => richer).then(() => rejects(mark(f, 1), 'invalid_request')).then(() => check(!f.puts.length))
+            .then(() => allowSecond(f)).then(() => mark(f, 1))
+            .then(() => check(series(f).state.watched.startsWith('tt2001:1:1:2:')));
     },
     shift() {
         const ids = ['a', 'b', 'c', 'd'];
@@ -73,24 +199,14 @@ const cases = {
         check(setWatched(raw, ids.concat('e'), 'e', true));
     },
     fallback(f) {
-        const second = 'https://second.example/manifest.json';
-        intercept(f, '/addonCollectionGet', next => next().then(response => {
-            const addons = JSON.parse(response.body).result.addons;
-            addons.push({ transportUrl: second, manifest: Object.assign({}, addons[0].manifest, { id: 'example.second' }) });
-            return answer({ addons: addons });
-        }));
+        let reads = 0;
         intercept(f, '/meta/', () => answer(null));
-        let fallbackReads = 0;
-        intercept(f, 'second.example/meta/', () => {
-            ++fallbackReads;
-            return Promise.resolve({ status: 200, body: JSON.stringify({ meta: f.metas.tt2001 }) });
-        });
         series(f).state.watched = setWatched(null, ['tt2001:1:1'], 'tt2001:1:1', true);
-        return f.source.refreshAccount({}, f.host).then(() => f.source.approveOrigin({ origin: 'https://second.example', purpose: 'connection' }, f.host))
+        return addSecond(f, false, () => { ++reads; return f.metas.tt2001; }).then(() => allowSecond(f))
             .then(() => f.source.episodes({ seriesId: show }, f.host)).then(page => {
                 check(page.items.length && page.items[0].played === undefined);
                 return rejects(mark(f, 1), 'invalid_request');
-            }).then(() => check(!f.puts.length && fallbackReads === 1));
+            }).then(() => check(!f.puts.length && reads === 1));
     },
     length() {
         const ids = ['a', 'b', 'c', 'd', 'e'];
@@ -103,8 +219,20 @@ const cases = {
         delete f.metas.tt2001;
         return rejects(mark(f, 2), 'invalid_request').then(() => check(!f.puts.length));
     },
-    inconsistent(f) {
+    // An id is a name: Kitsu and others number episodes differently from their ids.
+    names(f) {
         f.metas.tt2001.videos[1].episode = 4;
+        return mark(f, 2).then(() => check(ticked(f) === 'tt2001:1:2'));
+    },
+    // Stremio keeps the first of two entries with one id, and rejects a list with an entry that has none.
+    duplicate(f) {
+        const videos = f.metas.tt2001.videos;
+        videos.unshift({ id: 'tt2001:1:1', season: 1, episode: 1 });
+        videos.push({ id: 'tt2001:1:1', season: 3, episode: 1 });
+        return mark(f, 2).then(() => check(series(f).state.watched.startsWith('tt2001:1:2:2:')));
+    },
+    nameless(f) {
+        f.metas.tt2001.videos.push({ season: 0, episode: 1 });
         return rejects(mark(f, 2), 'invalid_request').then(() => check(!f.puts.length));
     },
     missing(f) {
@@ -129,18 +257,10 @@ const cases = {
     duration(f) {
         series(f).state.duration = 600000;
         return report(f, 'start', 2, 0).then(() => report(f, 'stop', 2, 550))
-            .then(() => check(f.saved() === 550000 && series(f).state.duration === 2400000 && !series(f).state.watched));
+            .then(() => check(f.saved() === 550000 && series(f).state.duration === 2400000));
     },
     failedSwitch(f) {
         return report(f, 'stop', 2, 0, { failed: true }).then(() => check(!f.puts.length));
-    },
-    restart(f) {
-        return report(f, 'start', 1, 2200).then(() => report(f, 'stop', 1, 2200, { transition: 'restart' }))
-            .then(() => check(f.saved() === 2200000 && !series(f).state.watched));
-    },
-    seek(f) {
-        return report(f, 'start', 1, 0).then(() => report(f, 'progress', 1, 2200, { reason: 'seek' }))
-            .then(() => report(f, 'stop', 1, 2200)).then(() => check(f.saved() === 2200000 && !series(f).state.watched));
     },
     reset(f) {
         series(f).state.timeWatched = 2000000;
@@ -149,20 +269,16 @@ const cases = {
     count(f) {
         f.library[0].state.duration = 2400000;
         f.library[0].state.timeWatched = 1700000;
-        return report(f, 'start', 0, 1700).then(() => report(f, 'stop', 0, 2200))
-            .then(() => f.source.played({ itemId: movie, value: true }, f.host))
+        const played = () => f.source.played({ itemId: movie, value: true }, f.host);
+        // Spool tells a play again when it cannot know that the first call arrived.
+        return report(f, 'start', 0, 1700).then(() => report(f, 'stop', 0, 2200)).then(played).then(played)
             .then(() => check(f.puts[f.puts.length - 1].state.timesWatched === 1));
     },
     advance(f) {
         const videos = f.metas.tt2001.videos;
         videos[2].released = videos[1].released;
         videos.reverse();
-        return mark(f, 2).then(() => report(f, 'start', 1, 100)).then(() => report(f, 'stop', 1, 2200))
-            .then(() => check(series(f).state.video_id === 'tt2001:1:3' && f.saved() === 1));
-    },
-    threshold(f) {
-        return report(f, 'start', 1, 2199).then(() => report(f, 'stop', 1, 2200))
-            .then(() => check(!series(f).state.watched && f.saved() === 1));
+        return mark(f, 2).then(() => mark(f, 1)).then(() => check(series(f).state.video_id === 'tt2001:1:3' && f.saved() === 1));
     },
     date(f) {
         series(f).state.video_id = 'tt2001:1:3';
@@ -224,10 +340,6 @@ const cases = {
             ({ id: 'tt2001:1:' + (i + 1), season: 1, episode: i + 1 }));
         series(f).state.watched = 'tt2001:1:4000:4000:eJz7/38UjDQAAHc78hw=';
         return mark(f, 1).then(() => check(series(f).state.timeOffset === 0 && videos.length === 4000));
-    },
-    legacy(f) {
-        return f.report('start', 100, false, ep(1)).then(() => f.report('stop', 2200, false, ep(1)))
-            .then(() => check(!series(f).state.watched && series(f).state.video_id === 'tt2001:1:1' && f.saved() === 0));
     }
 };
 
