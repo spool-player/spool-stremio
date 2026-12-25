@@ -42,6 +42,9 @@ ticked in Stremio, and the series moves to its next episode. Nothing is ticked w
 lost episodes before the last tick, or where the account's first add-on for the title does not have it
 or still needs permission. Plays made offline follow with the date they were made: one older than the
 entry can tick its episode, but never moves the series or a film back, nor undoes a later mark or removal.
+Stremio keeps one date of change per title, so two things cannot be known: that an episode was unmarked before
+the title's latest play (an older play ticks it again), and that this device's clock was wrong when a play was
+made (one dated in the future changes no title the account already has).
 The add-on list refreshes when the account starts and when its settings open; add-ons on
 a host the account has not granted wait for Spool's consent prompt, one per host: the account's settings
 allow them all in one step, and the stream picker asks for one a title needs right there, then lists its

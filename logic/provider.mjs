@@ -596,7 +596,7 @@ function time(value) {
 }
 function isoDate(value) { return time(value) ? value : undefined; }
 // A time by this device's clock as the server's, whose Date has whole seconds.
-function serverTime(deviceAt, now) { return now - Math.max(0, Math.floor((Date.now() - deviceAt) / 1000)) * 1000; }
+function serverTime(deviceAt, now, round) { return now - Math.max(0, (round || Math.floor)((Date.now() - deviceAt) / 1000)) * 1000; }
 // On an episode list from the first add-on for its title: the add-ons it was chosen from. No WeakSet or WeakMap holds
 // this, because Qt 6.12's garbage collector leaves dead entries in both and the next lookup crashes.
 const ticksOrder = Symbol('ticksOrder');
@@ -1256,12 +1256,14 @@ export function createSource(configuration, sourceHost) {
                 return true;
             });
     }
+    // Another account may sign in during any wait. What was read for the one before must not reach its pages.
+    function sameAccount(session) { if (config.account !== session) fail('configuration_changed'); }
     function libraryItems(host, fresh) {
         const session = config.account;
         if (!session) fail('sign_in_required');
         if (library.account !== session) library = { account: session, items: undefined, fetched: 0, pending: undefined };
-        const state = library;
-        if (state.pending) return state.pending;
+        const state = library, mine = items => { sameAccount(session); return items; };
+        if (state.pending) return state.pending.then(mine);
         if (state.items && !fresh && Date.now() - state.fetched < libraryTtlMs) return Promise.resolve(state.items);
         state.pending = apiCall(network(host), 'datastoreGet', { authKey: session.authKey, collection: 'libraryItem', ids: [], all: true })
             .catch(error => {
@@ -1284,7 +1286,7 @@ export function createSource(configuration, sourceHost) {
                 state.pending = undefined;
                 throw error;
             });
-        return state.pending;
+        return state.pending.then(mine);
     }
     // A library past Spool's 8 MiB response bound: the newest entries by ID, a few hundred per request,
     // which also keeps each parse well inside the script time budget.
@@ -1378,8 +1380,10 @@ export function createSource(configuration, sourceHost) {
     function withLibrary(value, itemId, host, snapshot) {
         let target;
         try { target = libraryTarget(itemId); } catch (_) { return Promise.resolve(value); }
-        if (!config.account || !value) return Promise.resolve(value);
+        const session = config.account;
+        if (!session || !value) return Promise.resolve(value);
         return Promise.resolve(snapshot || libraryItems(host)).then(items => target.video ? starting.then(() => items) : items).then(items => {
+            sameAccount(session);
             const record = items.get(target.id);
             if (!record || record.type !== target.type) return value;
             const state = record.state, result = Object.assign({}, value);
@@ -1439,7 +1443,7 @@ export function createSource(configuration, sourceHost) {
         if (!session) fail('unsupported_capability');
         const target = libraryTarget(itemId, marks), clock = {};
         const previous = writes.get(target.id) || Promise.resolve();
-        const active = () => { if (config.account !== session) fail('configuration_changed'); };
+        const active = () => sameAccount(session);
         const read = () => { active(); return serverRecord(target, host, session, clock).catch(step('read')); };
         let fresh, parent;
         const next = previous.catch(() => {}).then(() => {
@@ -1565,6 +1569,11 @@ export function createSource(configuration, sourceHost) {
         if (record.temp && !milliseconds(state.timesWatched)) record.removed = true;
         if (record.removed) record.temp = true;
     }
+    // Whether the last change to an entry was a play: a play writes lastWatched and the change date alike, here and in
+    // Stremio's apps, while an unmark or a removal leaves lastWatched behind.
+    function byPlay(record, state) {
+        return Math.abs(time(record._mtime) - time(state.lastWatched)) < 1000 && !(record.removed && !record.temp);
+    }
     function markPlayed(record, state, target, value, now, episode) {
         if (episode) {
             // The place moves with a mark, or when its own episode is unmarked. Unmarking a season only takes ticks.
@@ -1575,7 +1584,9 @@ export function createSource(configuration, sourceHost) {
             if (!state.watched) fail('invalid_request');
             if (!current) return;
             const released = videos.get(marked[marked.length - 1]).released;
-            if (value && time(released) > time(state.lastWatched))
+            // Spool marks a finished play seconds after its stop.
+            if (value && byPlay(record, state) && time(now) - time(state.lastWatched) <= lateSlackMs) state.lastWatched = now;
+            else if (value && time(released) > time(state.lastWatched))
                 state.lastWatched = time(released) > time(now) ? now : released;
         } else if (value) {
             state.lastWatched = now;
@@ -1592,34 +1603,32 @@ export function createSource(configuration, sourceHost) {
         if (value && episode && !live(record)) advanceSeries(state, episode, now);
         else state.timeOffset = 0;
     }
-    // One play made at `at`, on an entry last changed at `changed`. All it has to go by is the entry: a play sets lastWatched
-    // with the change date, an edit such as a mark or a removal leaves it behind.
-    function latePlay(record, state, play, at, changed, now, parent) {
+    // One play made at `at`, on an entry changed at `found` by the server. It moves the entry only when it is newer for certain.
+    function latePlay(record, state, play, at, found, now, parent) {
         const video = videoOf(record, play.target), marks = play.played && !!play.target.video, other = state.video_id !== video;
-        const byPlay = Math.abs(changed - time(state.lastWatched)) <= 10000 && !(record.removed && !record.temp);
         let episode;
         try { if (marks && parent) episode = episodeState(parent, state, play.target); } catch (error) {
             if (error.message !== 'invalid_request') throw error;
         }
-        const recorded = changed > at - lateSlackMs;
+        const recorded = found > at - lateSlackMs;
         // It came before, and its answer was lost: the series moved on from it, or the film or last episode is at its end.
         if (recorded && other && episode && getWatched(episode.parsed, episode.ids, video)) return 'applied';
-        if (recorded && play.played && !other && byPlay && milliseconds(state.flaggedWatched) && !milliseconds(state.timeOffset)) return 'applied';
+        if (recorded && play.played && !other && milliseconds(state.flaggedWatched) && !milliseconds(state.timeOffset)) return 'applied';
         // Its own stop is what changed the entry; at most the mark is missing.
-        const stopped = recorded && changed < at + lateSlackMs && byPlay && !other && Math.abs(milliseconds(state.timeOffset) - play.position) < 1000;
+        const stopped = recorded && found < at + lateSlackMs && !other && byPlay(record, state)
+            && Math.abs(milliseconds(state.timeOffset) - play.position) < 1000;
         if (stopped && !play.played) return 'applied';
-        if (changed > at && !stopped) {
+        if (found >= at && !stopped) {
             // After a later play of another episode the tick is missing because nobody told; after an edit it may have been taken.
-            if (!marks || !other || !byPlay) return 'superseded';
+            if (!marks || !other || !byPlay(record, state)) return 'superseded';
             const raw = episode && setWatched(state.watched, episode.ids, episode.marked, true, episode.parsed);
             if (!raw) return 'rejected';
             state.watched = raw;
             return 'ticked';
         }
-        const date = new Date(at).toISOString();
-        playback(record, state, play.target, true, date, play, { position: play.position, playerDuration: play.duration, elapsed: 0 });
+        playback(record, state, play.target, true, new Date(at).toISOString(), play,
+            { position: play.position, playerDuration: play.duration, elapsed: 0 });
         if (play.played && (episode || !marks)) markPlayed(record, state, play.target, true, now, episode);
-        state.lastWatched = date;
         return 'moved';
     }
     // The late plays of one library entry, oldest first, in one write. It gets the date of the last play, as Stremio's apps
@@ -1628,15 +1637,21 @@ export function createSource(configuration, sourceHost) {
         const results = [], marked = plays.find(play => play.played && play.target.video);
         return writeLibrary((marked || plays[0]).itemId, host, true, (record, state, target, now, exists, parent) => {
             const found = exists ? time(record._mtime) : 0;
-            let changed = found, written = false;
+            let last = 0, written = false;
             plays.forEach(play => {
-                const at = serverTime(play.deviceAt, time(now)), result = latePlay(record, state, play, at, changed, now, parent);
-                if (result === 'moved') changed = Math.max(changed, at);
+                // A date still to come, from a clock put right since, is not certain either: the entry's own then stands.
+                const at = play.deviceAt > Date.now() + lateSlackMs ? found || time(now) : serverTime(play.deviceAt, time(now), Math.ceil);
+                const result = latePlay(record, state, play, at, found, now, parent);
+                if (result === 'moved') last = Math.max(last, at);
                 written = written || result === 'moved' || result === 'ticked';
                 results.push(['moved', 'ticked'].includes(result) ? 'applied' : result);
             });
-            // Stremio's apps fetch an entry only when its date is a whole second later than theirs.
-            return written ? Math.max(changed, found && found + 1000) : 'settled';
+            if (!written) return 'settled';
+            // Stremio's apps fetch an entry only when its date is in a later second than theirs. It must not pass the present,
+            // or a stop that follows at once would look older.
+            const date = Math.max(found, last, Math.min(Math.floor(found / 1000) * 1000 + 1000, time(now)));
+            state.lastWatched = new Date(date).toISOString();
+            return date;
         }, undefined, marked && 'late').then(() => results);
     }
     // Ticks need the account's add-on order, so whatever shows or writes them waits until this has ended.
@@ -1949,9 +1964,10 @@ export function createSource(configuration, sourceHost) {
                 try {
                     if (!Number.isSafeInteger(play.deviceAt) || play.deviceAt <= 0) fail('invalid_request');
                     const target = libraryTarget(play.itemId), entry = key([target.type, target.id]);
+                    const row = { index: index, itemId: play.itemId, target: target, deviceAt: play.deviceAt, played: play.played === true,
+                        position: positionMs(play.positionTicks), duration: play.runtimeTicks ? positionMs(play.runtimeTicks) : 0 };
                     if (!entries.has(entry)) entries.set(entry, []);
-                    entries.get(entry).push({ index: index, itemId: play.itemId, target: target, deviceAt: play.deviceAt, played: play.played === true,
-                        position: positionMs(play.positionTicks), duration: play.runtimeTicks ? positionMs(play.runtimeTicks) : 0 });
+                    entries.get(entry).push(row);
                 } catch (_) { results[index] = 'rejected'; }
             });
             let failure, failed = 0, answered = false, over = false;
@@ -1962,7 +1978,7 @@ export function createSource(configuration, sourceHost) {
                 // After four failures in a row it is the account that is out of reach, not a title.
                 if (over || failed > 3) return undefined;
                 return Promise.resolve().then(() => {
-                    if (config.account !== session) fail('configuration_changed');
+                    sameAccount(session);
                     return latePlays(plays, host);
                 }).catch(error => {
                     if (error.message !== 'http_401' && !cancelled(error))
@@ -1985,7 +2001,7 @@ export function createSource(configuration, sourceHost) {
             const late = host.delay(10000).then(() => host.delay(2500)).catch(() => told);
             return Promise.race([told, late]).then(() => {
                 over = true;
-                if (config.account !== session) fail('configuration_changed');
+                sameAccount(session);
                 if (failure && (!answered || signedOut())) throw failure;
                 return { results: args.plays.map((_, index) => results[index] || 'later') };
             });
@@ -2007,7 +2023,7 @@ export function createSource(configuration, sourceHost) {
         details: (args, host) => detail(args, host).then(value => withLibrary(value, args.itemId, host)).then(value => ({ item: value })),
         items: (args, host) => {
             // Replay compares these rows against the queued play. Never substitute an unknown state.
-            const snapshot = config.account ? libraryItems(host, true) : Promise.resolve();
+            const session = config.account, snapshot = session ? libraryItems(host, true) : Promise.resolve();
             return snapshot.then(items => {
                 const rows = [], ids = args.ids || []; let chain = Promise.resolve();
                 ids.forEach(id => {
@@ -2017,7 +2033,7 @@ export function createSource(configuration, sourceHost) {
                             if (ids.length < 2 || !['metadata_unavailable', 'invalid_metadata'].includes(error.message)) throw error;
                         });
                 });
-                return chain.then(() => ({ items: rows, cursor: null, exhausted: true }));
+                return chain.then(() => { sameAccount(session); return { items: rows, cursor: null, exhausted: true }; });
             });
         },
         seasons: (args, host) => meta({ itemId: args.seriesId }, host).then(value => {
@@ -2032,11 +2048,12 @@ export function createSource(configuration, sourceHost) {
             if (season && (season.length !== 2 || season[0] !== args.seriesId || episodeNumber(season[1]) === undefined)) fail('invalid_item_id');
             const videos = episodesOf(value).filter(entry => !season || episodeNumber(entry.season) === Number(season[1]));
             const series = unpack(args.seriesId, 2)[1];
-            const loaded = config.account ? libraryItems(host).then(items => starting.then(() => items.get(series)), error => {
+            const session = config.account, loaded = session ? libraryItems(host).then(items => starting.then(() => items.get(series)), error => {
                 if (cancelled(error)) throw error;
                 return undefined;
             }) : Promise.resolve(undefined);
             return loaded.then(record => {
+                sameAccount(session);
                 const ids = tickIds(value);
                 const watchedState = record && ids.length ? parseWatched(record.state.watched, ids) : null;
                 return localPage(videos, args, entry => applyEpisodeState(episodeItem(entry, value, args.seriesId), record, entry.id, watchedState, ids));

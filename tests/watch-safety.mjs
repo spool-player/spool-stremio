@@ -287,7 +287,7 @@ const cases = {
         return send(f, [late(f, 1, 90), late(f, 2, 60, 700)], ['applied', 'superseded']).then(() => {
             const state = series(f).state;
             check(f.puts.length === 1 && ticked(f) === 'tt2001:1:1' && state.video_id === 'tt2001:1:3' && f.saved() === 900000);
-            check(state.lastWatched === was.state.lastWatched && !state.timesWatched);
+            check(state.lastWatched === series(f)._mtime && !state.timesWatched);
             // Stremio's apps fetch an entry whose date is a second later. A newer edit of theirs must still win.
             check(Date.parse(series(f)._mtime) === Date.parse(was._mtime) + 1000);
             return send(f, [late(f, 2, 50)], ['applied']);
@@ -330,6 +330,70 @@ const cases = {
             return send(f, [late(f, 1, 90)], ['superseded']);
         }).then(() => check(!f.puts.length));
     },
+    // Unmarked right after a play: an edit all the same, however soon it came.
+    lateUnmarkedSoon(f) {
+        const soon = () => { f.now += 5000; };
+        return mark(f, 1).then(soon).then(() => report(f, 'stop', 2, 600)).then(soon).then(() => mark(f, 1, false))
+            .then(() => send(f, [late(f, 1, 90)], ['superseded'])).then(() => check(ticked(f) === '' && series(f).state.video_id === 'tt2001:1:2'))
+            .then(() => report(f, 'stop', 0, 600)).then(soon).then(() => f.source.favorite({ itemId: movie, value: true }, f.host))
+            .then(() => f.source.favorite({ itemId: movie, value: false }, f.host)).then(() => send(f, [late(f, 0, 90)], ['superseded']));
+    },
+    // Another Spool finished an episode there. Its mark comes seconds after its stop, and takes nothing away.
+    lateFinished(f) {
+        return report(f, 'stop', 2, 2300).then(() => { f.now += 4000; return mark(f, 2); }).then(() => {
+            f.now += 60 * minute;
+            return send(f, [late(f, 1, 90)], ['applied']);
+        }).then(() => check(ticked(f) === 'tt2001:1:1,tt2001:1:2' && series(f).state.video_id !== 'tt2001:1:1'));
+    },
+    // A mark by hand, long after the play, keeps the date of that play as before.
+    lateHand(f) {
+        const at = new Date(f.now).toISOString();
+        return report(f, 'stop', 2, 600).then(() => { f.now += 60 * minute; return mark(f, 2); }).then(() => check(series(f).state.lastWatched === at));
+    },
+    // In whole seconds a play from just before the other device's looks as new as that one. It has to be newer for certain.
+    lateTie(f) {
+        const before = () => Object.assign(late(f, 0, 0, 1200), { deviceAt: f.now - 600 });
+        elsewhere(f, 'tt1001', 0, 'tt1001', { timeOffset: 0, flaggedWatched: 1, timesWatched: 1 });
+        return send(f, [before()], ['superseded']).then(() => {
+            elsewhere(f, 'tt1001', 0, 'tt1001', { timeOffset: 0, flaggedWatched: 1, timesWatched: 1 });
+            // The finish at 0.9 s, the play at 0.3 s, told at 2.0 s.
+            f.library.find(entry => entry._id === 'tt1001')._mtime = new Date(f.now).toISOString();
+            f.now += 2000;
+            return send(f, [Object.assign(late(f, 0, 0, 1200), { deviceAt: f.now - 1700 })], ['superseded']);
+        }).then(() => check(!f.puts.length));
+    },
+    // This device's clock ran three hours ahead and was then put right: the date is still to come, so it says nothing.
+    lateClock(f) {
+        const ahead = 180 * minute, plays = [late(f, 1, 90 - 180), late(f, 2, 60 - 180)], real = Date.now;
+        f.metas.tt2001.videos[2].released = f.metas.tt2001.videos[1].released;
+        Date.now = () => f.now + ahead;
+        return send(f, plays, ['applied', 'applied']).then(() => { Date.now = real; return send(f, plays, ['applied', 'applied']); }).then(() => {
+            check(f.puts.length === 1 && series(f).state.timesWatched === 2 && series(f).state.video_id === 'tt2001:1:3');
+            elsewhere(f, 'tt1001', 10, 'tt1001', { lastWatched: null }, { removed: true });
+            return send(f, [late(f, 0, -120, 700)], ['superseded']);
+        }).then(() => send(f, [Object.assign(late(f, 0, -120, 700), { itemId: JSON.stringify(['movie', 'tt1002']) })], ['applied']))
+            .then(() => check(f.puts.length === 2 && agoOf(f, f.puts[1]._mtime) === 0));
+    },
+    // A tick dates the entry no later than now, so a stop that follows at once is still newer.
+    lateNow(f) {
+        return report(f, 'stop', 2, 600).then(() => send(f, [late(f, 1, 90)], ['applied'])).then(() => report(f, 'stop', 2, 800))
+            .then(() => check(ticked(f) === 'tt2001:1:1' && f.saved() === 800000 && agoOf(f, series(f)._mtime) === 0));
+    },
+    // Sixteen old episodes, each told on its own, all get their ticks, and Stremio's apps a date to fetch each by.
+    lateOneByOne(f) {
+        f.metas.tt2001.videos = Array.from({ length: 20 }, (_, i) => ({ id: 'tt2001:1:' + (i + 1), season: 1, episode: i + 1 }));
+        elsewhere(f, 'tt2001', 10, 'tt2001:1:18', { timeOffset: 900000 });
+        const numbers = Array.from({ length: 16 }, (_, i) => i + 1);
+        return numbers.reduce((chain, n) => chain.then(() => {
+            const was = Date.parse(series(f)._mtime);
+            return send(f, [late(f, n, 90 - n)], ['applied']).then(() => check(Date.parse(series(f)._mtime) === was + 1000));
+        }), Promise.resolve()).then(() => check(ticked(f).split(',').length === 16 && series(f).state.video_id === 'tt2001:1:18' && f.saved() === 900000));
+    },
+    // An entry dated ahead of the server's clock keeps that date: Stremio's apps would push theirs over an earlier one.
+    lateAhead(f) {
+        elsewhere(f, 'tt2001', -120, 'tt2001:1:3', { timeOffset: 900000 });
+        return send(f, [late(f, 1, 90)], ['applied']).then(() => check(ticked(f) === 'tt2001:1:1' && agoOf(f, series(f)._mtime) === -120));
+    },
     // The write arrived and its answer did not, so everything comes again, now with the server's clock read a second later.
     lateTwice(f) {
         const plays = [late(f, 0, 100), late(f, 1, 90), late(f, 2, 50)];
@@ -365,6 +429,10 @@ const cases = {
     lateStop(f) {
         return report(f, 'stop', 1, 700, { deviceAt: f.now - 2500 }).then(() => send(f, [Object.assign(late(f, 1, 0, 700),
             { deviceAt: f.now - 2500 })], ['applied'])).then(() => check(f.puts.length === 1));
+    },
+    // The only play of its title is unusable.
+    lateAlone(f) {
+        return send(f, [Object.assign(late(f, 1, 70), { positionTicks: 'x' })], ['rejected']).then(() => check(!f.puts.length));
     },
     lateUnusable(f) {
         f.library.push({ _id: 'tt3001', name: 'Damaged', type: 'series', removed: false, temp: false, _mtime: '2026-01-01T00:00:00Z',
@@ -464,6 +532,24 @@ const cases = {
         return f.source.signIn({ email: 'fixture@example.invalid', password: 'fixture' }, f.host)
             .then(() => rejects(f.source.pastPlays({ plays: films(f, 12) }, f.host), 'configuration_changed'))
             .then(() => check(f.puts.length <= 4));
+    },
+    // Another account signs in while a page waits. What it had of the first one must not show.
+    switched(f) {
+        const other = () => f.source.signIn({ email: 'fixture@example.invalid', password: 'fixture' }, f.host).then(() => f.source.finishSignIn());
+        const views = [() => f.source.episodes({ seriesId: show }, f.host), () => f.source.details({ itemId: ep(1) }, f.host),
+            () => f.source.items({ ids: [ep(1)] }, f.host)];
+        const holds = views.map(view => ['/addonCollectionGet', view]).concat([['/meta/movie/', () => f.source.items({ ids: [ep(1), movie] }, f.host)],
+            ['/datastoreGet', () => f.source.resume({ limit: 10 }, f.host)], ['/datastoreGet', () => f.source.browse({ parentId: 'library' }, f.host)]]);
+        return holds.reduce((chain, [part, view]) => chain.then(() => fixture()).then(g => {
+            f = g;
+            intercept(f, '/login', () => answer({ authKey: 'fixture', user: { _id: 'another' } }));
+            f.failing = part === '/addonCollectionGet' ? 'addons' : '';
+            return f.start();
+        }).then(() => {
+            f.failing = '';
+            return hold(f, part, view, other).then(page => check(!/favorite|played|resumeTicks|datePlayed/.test(JSON.stringify(page))),
+                error => check(error.message === 'configuration_changed'));
+        }), Promise.resolve());
     },
     // Started offline: the ticks show with the first library the account sends, in the same view.
     offlineStart(f) {
