@@ -213,18 +213,17 @@ function writesCreateMoveOrFail() {
         return f.source.played({ itemId: ep('tt2002', 1), value: true }, f.host);
     }).then(() => {
         const created = f.puts[f.puts.length - 1];
-        equal([created._id, created.removed, created.temp, created.state.video_id, created.state.flaggedWatched, created.state.timesWatched],
-            ['tt2002', true, true, 'tt2002:1:1', 1, 1], 'played for an unsaved episode creates a temporary series record');
+        equal([created._id, created.removed, created.temp, Boolean(created.state.watched), created.state.lastWatched],
+            ['tt2002', true, true, true, '2025-01-01T00:00:00Z'], 'played for an unsaved episode creates a temporary series record with watched bitfield');
         return f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host);
     }).then(() => {
-        const moved = f.puts[f.puts.length - 1];
-        equal([moved._id, moved.state.video_id, moved.state.timeOffset],
-            ['tt2001', 'tt2001:1:2', 1], 'played for another episode moves and advances the series record');
+        const updated = f.puts[f.puts.length - 1];
+        equal([updated._id, updated.state.video_id, updated.state.timeOffset, Boolean(updated.state.watched)],
+            ['tt2001', 'tt2001:1:2', 90000, true], 'played for another episode updates the watched bitfield without clobbering progress');
         const writes = f.puts.length;
         return rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9999']), positionTicks: '0' }, f.host), 'item_not_found')
             .then(() => rejects(() => f.source.progress({ itemId: ep('tt2001', 1), positionTicks: '0' }, f.host), 'item_not_found'))
             .then(() => rejects(() => f.source.played({ itemId: JSON.stringify(['movie', 'tt9999']), value: false }, f.host), 'item_not_found'))
-            .then(() => rejects(() => f.source.played({ itemId: ep('tt2001', 1), value: false }, f.host), 'item_not_found'))
             .then(() => rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9999']), positionTicks: seconds(60) }, f.host), 'metadata_unavailable'))
             .then(() => {
                 f.failing = 'lookup';
@@ -250,8 +249,10 @@ function finishedEpisodeAdvances() {
     }).then(() => {
         const put = f.puts[f.puts.length - 1];
         equal([put.state.video_id, put.state.timeOffset], ['tt2001:1:2', 0], 'no released next episode clears position');
-        // Marking episode 1 watched also advances to episode 2.
-        return f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host);
+        // Marking current episode 1 watched also advances to episode 2 (unmarking ep 2 first so it is unwatched).
+        return f.source.progress({ itemId: ep('tt2001', 1), positionTicks: seconds(100) }, f.host)
+            .then(() => f.source.played({ itemId: ep('tt2001', 2), value: false }, f.host))
+            .then(() => f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host));
     }).then(() => {
         const put = f.puts[f.puts.length - 1];
         equal([put.state.video_id, put.state.timeOffset], ['tt2001:1:2', 1], 'marking an episode watched advances to the next episode');
