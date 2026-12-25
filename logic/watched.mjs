@@ -8,6 +8,7 @@ function decodeBase64(s) {
     for (let i = 0, o = 0; i < s.length; i += 4) {
         let n = 0;
         for (let k = 0; k < 4; ++k) { const v = s[i + k] === '=' && i + k >= s.length - pad ? 0 : b64.indexOf(s[i + k]); if (v < 0) return null; n = (n << 6) | v; }
+        if (i + 4 === s.length && ((pad === 2 && (n & 65535)) || (pad === 1 && (n & 255)))) return null;
         out[o++] = n >> 16; if (o < out.length) out[o++] = (n >> 8) & 255; if (o < out.length) out[o++] = n & 255;
     }
     return out;
@@ -93,23 +94,59 @@ function zlibInflate(bytes) {
 }
 const num = v => (typeof v === 'string' && /^\d+$/.test(v) && (v = Number(v)), Number.isSafeInteger(v) && v >= 0 ? v : -Infinity);
 const relMs = v => { const ms = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isFinite(ms) ? ms : -Infinity; };
-export const sortedVideoIds = videos => (Array.isArray(videos) ? videos.slice() : []).sort((a, b) => (num(a.season) - num(b.season))
+export const maxEpisodes = 10000;
+export const sortedVideoIds = videos => (Array.isArray(videos) && videos.length <= maxEpisodes ? videos.slice() : []).sort((a, b) => (num(a.season) - num(b.season))
     || (num(a.episode) - num(b.episode)) || (relMs(a.released) - relMs(b.released)) || 0).map(v => v.id);
-export function parseWatched(raw, ids) {
-    const n = Math.ceil(ids.length / 8); if (n > maxBytes) return { status: 'unreadable' };
-    if (raw === null || raw === undefined || raw === '') return { status: 'empty', bytes: new Uint8Array(n) };
-    const parts = typeof raw === 'string' ? raw.split(':') : [], buf = parts.pop(), len = parts.pop(), anchor = parts.join(':');
-    const old = parts.length && /^\d{1,7}$/.test(len) ? zlibInflate(decodeBase64(buf)) : null; if (!old) return { status: 'unreadable' };
-    const bytes = new Uint8Array(n); if (old.every(b => b === 0)) return { status: 'ok', bytes: bytes };
-    const idx = ids.indexOf(anchor); if (idx < 0) return { status: 'unreadable' };
-    for (let i = 0, off = Number(len) - idx - 1; i < ids.length; ++i)
-        if (i + off >= 0 && i + off < old.length * 8 && ((old[(i + off) >> 3] >> ((i + off) & 7)) & 1)) bytes[i >> 3] |= 1 << (i & 7);
-    return { status: 'ok', bytes: bytes };
+const unknown = { status: 'unreadable' };
+function lastSet(bytes) {
+    for (let i = bytes.length - 1; i >= 0; --i)
+        if (bytes[i]) return i * 8 + 31 - Math.clz32(bytes[i]);
+    return -1;
 }
-export const getWatched = (p, ids, id) => { const i = p && p.status !== 'unreadable' ? ids.indexOf(id) : -1; return i < 0 ? undefined : ((p.bytes[i >> 3] >> (i & 7)) & 1) !== 0; };
-export function setWatched(raw, ids, id, value) {
-    const p = parseWatched(raw, ids), i = ids.indexOf(id); if (p.status === 'unreadable' || i < 0) return null;
-    if (value) p.bytes[i >> 3] |= 1 << (i & 7); else p.bytes[i >> 3] &= ~(1 << (i & 7));
-    let last = 0; for (let k = ids.length - 1; k >= 0; --k) if ((p.bytes[k >> 3] >> (k & 7)) & 1) { last = k; break; }
-    return (ids[last] || 'undefined') + ':' + (last + 1) + ':' + encodeBase64(zlibStore(p.bytes));
+export function decodeWatched(raw) {
+    if (typeof raw !== 'string' || raw.length > maxChars) return null;
+    const end = raw.lastIndexOf(':'), split = raw.lastIndexOf(':', end - 1);
+    const anchor = raw.slice(0, split), len = raw.slice(split + 1, end);
+    if (split < 1 || !/^[1-9]\d{0,5}$/.test(len)) return null;
+    const old = zlibInflate(decodeBase64(raw.slice(end + 1)));
+    if (!old) return null;
+    const last = lastSet(old);
+    if (Number(len) !== Math.max(0, last) + 1) return null;
+    return { anchor: anchor, last: last, old: old };
+}
+export function parseWatched(raw, ids) {
+    if (ids.length > maxEpisodes) return unknown;
+    const n = Math.ceil(ids.length / 8);
+    if (raw === null || raw === undefined || raw === '') return { status: 'empty', bytes: new Uint8Array(n) };
+    const decoded = decodeWatched(raw);
+    if (!decoded) return unknown;
+    const { old, anchor, last } = decoded, idx = ids.indexOf(anchor);
+    if (idx < 0 && !(last < 0 && anchor === 'undefined' && !old.length)) return unknown;
+    const bytes = new Uint8Array(n), offset = last < 0 ? 0 : last - idx;
+    // Core bounds both indices by the new list length. A shifted view is display-only.
+    for (let i = 0; i < ids.length; ++i) {
+        const j = i + offset;
+        if (j >= 0 && j < ids.length && (old[j >> 3] & (1 << (j & 7)))) bytes[i >> 3] |= 1 << (i & 7);
+    }
+    return { status: 'ok', bytes: bytes, shifted: offset !== 0 || old.length > n || (last < 0 && idx > 0) };
+}
+export function watchedAt(p, i) {
+    if (!p || p.status !== 'ok') return undefined;
+    return !!(p.bytes[i >> 3] & (1 << (i & 7)));
+}
+export function getWatched(p, ids, id) {
+    const i = ids.indexOf(id);
+    return i < 0 ? undefined : watchedAt(p, i);
+}
+export function setWatched(raw, ids, id, value, parsed) {
+    const p = parsed || parseWatched(raw, ids);
+    if (p.status === 'unreadable' || p.shifted) return null;
+    const i = ids.indexOf(id);
+    if (i < 0) return null;
+    if (value) p.bytes[i >> 3] |= 1 << (i & 7);
+    else p.bytes[i >> 3] &= ~(1 << (i & 7));
+    const last = Math.max(0, lastSet(p.bytes));
+    if (ids[last].length > maxChars) return null;
+    const result = ids[last] + ':' + (last + 1) + ':' + encodeBase64(zlibStore(p.bytes));
+    return result.length <= maxChars ? result : null;
 }

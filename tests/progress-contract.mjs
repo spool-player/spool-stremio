@@ -43,8 +43,8 @@ function rejects(run, code) {
 const seconds = value => String(value * 10000000);
 
 // One signed-in account with one saved film and one saved series. `failing` names the request that fails, as the host fails it.
-function fixture() {
-    const f = { now: 1800000000000, requests: [], puts: [], logs: [], failing: '', library: [
+export function fixture() {
+    const f = { metas: copy(metas), now: 1800000000000, requests: [], puts: [], logs: [], failing: '', library: [
         { _id: 'tt1001', name: 'Example Film', type: 'movie', poster: null, posterShape: 'poster', removed: false, temp: false,
             _ctime: '2026-01-01T00:00:00Z', _mtime: '2026-01-01T00:00:00Z', behaviorHints: hints,
             state: Object.assign({}, blank, { video_id: 'tt1001', duration: 6000000 }) },
@@ -60,7 +60,7 @@ function fixture() {
             if (url.startsWith(addon + '/meta/')) {
                 if (f.failing === 'lookup') return Promise.reject('network_error');
                 const id = decodeURIComponent(url.split('/').pop().slice(0, -5));
-                return Promise.resolve(metas[id] ? reply({ meta: metas[id] }) : reply({}, 404));
+                return Promise.resolve(f.metas[id] ? reply({ meta: f.metas[id] }) : reply({}, 404));
             }
             if (!url.startsWith(api)) return Promise.resolve(reply({}, 404));
             const method = url.slice(api.length), body = JSON.parse(request.body);
@@ -68,7 +68,8 @@ function fixture() {
                 return Promise.resolve(reply({ result: { addons: [{ transportUrl: addon + '/manifest.json', manifest: manifest }] } }));
             if (method === 'datastoreGet') {
                 if (f.failing === 'read') return Promise.reject('network_error');
-                return Promise.resolve(reply({ result: body.all ? f.library : f.library.filter(entry => body.ids.includes(entry._id)) }));
+                const result = body.all ? f.library : f.library.filter(entry => body.ids.includes(entry._id));
+                return Promise.resolve(Object.assign(reply({ result: result }), { headers: { date: new Date(f.now).toUTCString() } }));
             }
             if (method === 'datastorePut') {
                 if (f.failing === 'write') return Promise.reject('network_error');
@@ -112,7 +113,7 @@ function pauseSavesAtOnce() {
         equal(f.saved(), 100000, 'start writes');
         return f.after(30, 'progress', 130, true);
     }).then(sent => {
-        equal([sent, f.puts.length, f.saved()], [2, 2, 130000], 'a pause 30 s after the last write saves its place at once');
+        equal([sent, f.puts.length, f.saved()], [3, 2, 130000], 'a pause 30 s after the last write saves its place at once');
         equal(f.puts[1].state.timeWatched, 30000, 'the 30 s played before the pause count as watched');
     }));
 }
@@ -132,7 +133,7 @@ function seekWhilePaused() {
     return scenario(f => f.report('start', 100).then(() => f.after(30, 'progress', 130, true)).then(() => {
         return f.after(5, 'progress', 400, true);
     }).then(sent => {
-        equal([sent, f.puts.length, f.saved()], [2, 3, 400000], 'a seek while paused saves the new place');
+        equal([sent, f.puts.length, f.saved()], [3, 3, 400000], 'a seek while paused saves the new place');
         return f.after(5, 'progress', 400, true);
     }).then(sent => equal(sent, 0, 'the new place is not rewritten')));
 }
@@ -146,29 +147,24 @@ function playingAgain() {
         equal([sent, f.puts.length], [[0, 0], 2], 'playing within a minute of the pause write sends nothing');
         return f.after(5, 'progress', 190);
     }).then(sent => {
-        equal([sent, f.puts.length, f.saved()], [2, 3, 190000], 'playing writes a minute after the pause write');
+        equal([sent, f.puts.length, f.saved()], [3, 3, 190000], 'playing writes a minute after the pause write');
         return f.after(5, 'progress', 195);
     }).then(sent => equal(sent, 0, 'and then waits another minute')));
 }
 
-// A failed pause write rejects so Spool can retry, logs once, and does not spam paused ticks inside a minute.
+// A failed attempt cannot make a later retry look saved.
 function failedPauseRetries() {
     return scenario(f => f.report('start', 100).then(() => {
         f.failing = 'write';
         return rejects(() => f.after(30, 'progress', 130, true), 'network_error');
     }).then(() => {
         equal(f.warnings(), [{ code: 'network_error', step: 'write' }], 'the failed pause write is logged with its step');
-        let chain = Promise.resolve(0);
-        for (let index = 0; index < 11; ++index) chain = chain.then(total => f.after(5, 'progress', 130, true).then(sent => total + sent));
-        return chain;
-    }).then(sent => {
-        equal([sent, f.warnings().length], [0, 1], 'reports in the next minute do not retry');
         f.failing = '';
         return f.after(5, 'progress', 130, true);
     }).then(sent => {
-        equal([sent, f.puts.length, f.saved()], [2, 2, 130000], 'a minute after the failure the pause is saved');
-        return f.after(5, 'progress', 130, true).then(a => f.after(60, 'progress', 130, true).then(b => [a, b]));
-    }).then(sent => equal([sent, f.warnings().length], [[0, 0], 1], 'once saved, nothing more is sent or logged')));
+        equal([sent, f.puts.length, f.saved()], [3, 2, 130000], 'the retry saves the pause');
+        return f.after(5, 'progress', 130, true);
+    }).then(sent => equal(sent, 0, 'a saved pause stays quiet')));
 }
 
 // Start and stop write whatever the pause state.
@@ -176,9 +172,9 @@ function startAndStop() {
     return scenario(f => f.report('start', 100).then(() => f.after(30, 'progress', 130, true)).then(() => {
         const writes = f.puts.length;
         return f.after(5, 'stop', 130, true).then(sent => {
-            equal([sent, f.puts.length - writes, f.saved()], [2, 1, 130000], 'stop while paused writes');
+            equal([sent, f.puts.length - writes, f.saved()], [3, 1, 130000], 'stop while paused writes');
             return f.after(5, 'start', 130);
-        }).then(sent => equal([sent, f.puts.length - writes], [2, 2], 'start writes'));
+        }).then(sent => equal([sent, f.puts.length - writes], [3, 2], 'start writes'));
     }));
 }
 
@@ -195,8 +191,8 @@ function warningSteps() {
     })), Promise.resolve());
 }
 
-// Writes that wrote nothing fail; progress and played create temporary records or move the series pointer.
-function writesCreateMoveOrFail() {
+// New titles are temporary. Undated writes cannot move another episode.
+function conservativeWrites() {
     return scenario(f => f.source.progress({ itemId: unsaved, positionTicks: seconds(120) }, f.host).then(() => {
         const created = f.puts[f.puts.length - 1];
         equal([created._id, created.removed, created.temp, created.state.video_id, created.state.timeOffset],
@@ -207,22 +203,20 @@ function writesCreateMoveOrFail() {
         equal(page.items.some(entry => entry.id === unsaved), false, 'temporary records stay out of the saved library');
         return f.source.progress({ itemId: ep('tt2001', 2), positionTicks: seconds(90) }, f.host);
     }).then(() => {
-        const moved = f.puts[f.puts.length - 1];
-        equal([moved._id, moved.state.video_id, moved.state.timeOffset, moved.removed],
-            ['tt2001', 'tt2001:1:2', 90000, false], 'progress for another episode moves the series record');
+        equal(f.puts.length, 1, 'progress for another episode is settled without writing');
         return f.source.played({ itemId: ep('tt2002', 1), value: true }, f.host);
     }).then(() => {
         const created = f.puts[f.puts.length - 1];
         equal([created._id, created.removed, created.temp, Boolean(created.state.watched), created.state.lastWatched],
-            ['tt2002', true, true, true, '2025-01-01T00:00:00Z'], 'played for an unsaved episode creates a temporary series record with watched bitfield');
-        return f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host);
+            ['tt2002', true, true, true, null], 'played for an unsaved episode creates a temporary series record with watched bitfield');
+        return f.source.played({ itemId: ep('tt2001', 2), value: true }, f.host);
     }).then(() => {
         const updated = f.puts[f.puts.length - 1];
         equal([updated._id, updated.state.video_id, updated.state.timeOffset, Boolean(updated.state.watched)],
-            ['tt2001', 'tt2001:1:2', 90000, true], 'played for another episode updates the watched bitfield without clobbering progress');
+            ['tt2001', 'tt2001:1:1', 600000, true], 'played for another episode updates the watched bitfield without clobbering progress');
         const writes = f.puts.length;
         return rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9999']), positionTicks: '0' }, f.host), 'item_not_found')
-            .then(() => rejects(() => f.source.progress({ itemId: ep('tt2001', 1), positionTicks: '0' }, f.host), 'item_not_found'))
+            .then(() => rejects(() => f.source.progress({ itemId: ep('tt2001', 2), positionTicks: '0' }, f.host), 'item_not_found'))
             .then(() => rejects(() => f.source.played({ itemId: JSON.stringify(['movie', 'tt9999']), value: false }, f.host), 'item_not_found'))
             .then(() => rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9999']), positionTicks: seconds(60) }, f.host), 'metadata_unavailable'))
             .then(() => {
@@ -234,8 +228,8 @@ function writesCreateMoveOrFail() {
 
 // S1: finishing an episode moves the series to the next released episode (not season 0) and lists it in nextUp, not resume.
 function finishedEpisodeAdvances() {
-    return scenario(f => f.report('start', 100, false, ep('tt2001', 1)).then(() => {
-        return f.after(20, 'stop', 2200, false, ep('tt2001', 1));
+    return scenario(f => f.report('start', 100, false, ep('tt2001', 1), { deviceAt: f.now }).then(() => {
+        return f.after(20, 'stop', 2200, false, ep('tt2001', 1), { deviceAt: f.now + 20000 });
     }).then(() => {
         const put = f.puts[f.puts.length - 1];
         equal([put._id, put.state.video_id, put.state.timeOffset, put.state.flaggedWatched],
@@ -245,13 +239,13 @@ function finishedEpisodeAdvances() {
         equal(resume.items.map(entry => entry.id), [], 'advanced episode leaves resume');
         equal(nextUp.items.map(entry => [entry.id, entry.resumeTicks]), [[ep('tt2001', 2), undefined]], 'advanced episode appears in nextUp');
         // Episode 3 is unreleased (2099), so finishing episode 2 clears the position instead of advancing to it.
-        return f.report('start', 100, false, ep('tt2001', 2)).then(() => f.after(20, 'stop', 2200, false, ep('tt2001', 2)));
+        return f.report('start', 100, false, ep('tt2001', 2), { deviceAt: f.now, runtimeTicks: seconds(2400) })
+            .then(() => f.after(20, 'stop', 2200, false, ep('tt2001', 2), { deviceAt: f.now + 20000 }));
     }).then(() => {
         const put = f.puts[f.puts.length - 1];
         equal([put.state.video_id, put.state.timeOffset], ['tt2001:1:2', 0], 'no released next episode clears position');
-        // Marking current episode 1 watched also advances to episode 2 (unmarking ep 2 first so it is unwatched).
-        return f.source.progress({ itemId: ep('tt2001', 1), positionTicks: seconds(100) }, f.host)
-            .then(() => f.source.played({ itemId: ep('tt2001', 2), value: false }, f.host))
+        // Credits alone left episode 2 unticked. Marking episode 1 can advance to it.
+        return f.report('start', 100, false, ep('tt2001', 1), { deviceAt: f.now })
             .then(() => f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host));
     }).then(() => {
         const put = f.puts[f.puts.length - 1];
@@ -266,12 +260,12 @@ function reasonAndRuntimeTicks() {
         // Playing seek inside the 60 s window writes immediately without inflating timeWatched.
         return f.after(10, 'progress', 500, false, film, { reason: 'seek' });
     }).then(sent => {
-        equal([sent, f.saved(), f.puts[f.puts.length - 1].state.timeWatched], [2, 500000, 0],
+        equal([sent, f.saved(), f.puts[f.puts.length - 1].state.timeWatched], [3, 500000, 0],
             'playing seek writes at once without counting jumped time as watched');
         // Pause right after seek (same second) still writes because playback transitioned to paused.
         return f.after(1, 'progress', 500, true, film, { reason: 'pause' });
     }).then(sent => {
-        equal(sent, 2, 'pause writes immediately on transition to paused');
+        equal(sent, 3, 'pause writes immediately on transition to paused');
         // Repeated paused reports (tick, volume, pause, unknown) write nothing.
         return f.after(10, 'progress', 500, true, film, { reason: 'tick' })
             .then(a => f.after(10, 'progress', 500, true, film, { reason: 'volume' }).then(b => [a, b]))
@@ -279,10 +273,10 @@ function reasonAndRuntimeTicks() {
             .then(list => f.after(60, 'progress', 500, true, film, { reason: 'unknown_future' }).then(d => list.concat(d)));
     }).then(sent => {
         equal(sent, [0, 0, 0, 0], 'repeated paused reports write nothing');
-        // S4: player runtimeTicks fills missing duration so the 90% credits rule works; existing duration is kept.
+        // S4: player runtimeTicks fills missing duration so the 90% credits rule works; the player knows the actual runtime.
         return f.report('start', 100, false, film, { runtimeTicks: seconds(1234) });
     }).then(() => {
-        equal(f.puts[f.puts.length - 1].state.duration, 6000000, 'existing record duration is preserved');
+        equal(f.puts[f.puts.length - 1].state.duration, 1234000, 'player duration overrides stale metadata');
         return f.report('start', 10, false, noRuntime, { runtimeTicks: seconds(1000) });
     }).then(() => {
         equal(f.puts[f.puts.length - 1].state.duration, 1000000, 'player runtimeTicks fills missing duration');
@@ -356,6 +350,6 @@ function datePlayedAndOrder() {
 
 export function runProgressContract() {
     return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps,
-        writesCreateMoveOrFail, finishedEpisodeAdvances, reasonAndRuntimeTicks, olderHostCompatibility, datePlayedAndOrder]
+        conservativeWrites, finishedEpisodeAdvances, reasonAndRuntimeTicks, olderHostCompatibility, datePlayedAndOrder]
         .reduce((chain, run) => chain.then(() => run()), Promise.resolve());
 }

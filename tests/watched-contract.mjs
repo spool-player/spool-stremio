@@ -20,7 +20,7 @@ function rejects(run, code) {
         error => equal(error.message, code, 'expected ' + code));
 }
 function copy(value) { return JSON.parse(JSON.stringify(value)); }
-function reply(data, status) { return { status: status || 200, body: JSON.stringify(data) }; }
+function reply(data, status) { return { status: status || 200, headers: { date: new Date(Date.now()).toUTCString() }, body: JSON.stringify(data) }; }
 function flush() {
     let chain = Promise.resolve();
     for (let i = 0; i < 50; ++i) chain = chain.then(() => undefined);
@@ -95,21 +95,23 @@ function shiftingAndDamage() {
     const shiftedRight = parseWatched(base, withSpecial);
     equal(withSpecial.map(id => getWatched(shiftedRight, withSpecial, id)), [false, true, true, true, true, true, false],
         'inserting before anchor shifts bits right');
-    // Remove ep 1 before anchor: bits shift left by 1, preserving anchor ep 5.
+    // Core bounds both old and new indices by the shorter list.
     const trimmed = ['tt2934286:1:2', 'tt2934286:1:3', 'tt2934286:1:4', 'tt2934286:1:5'];
     const shiftedLeft = parseWatched(base, trimmed);
-    equal(trimmed.map(id => getWatched(shiftedLeft, trimmed, id)), [true, true, true, true],
-        'removing before anchor shifts bits left and keeps anchor');
+    equal(trimmed.map(id => getWatched(shiftedLeft, trimmed, id)), [true, true, true, false],
+        'shifted index at the new length is out of range');
     // Modifying one episode changes only that episode and updates the anchor to the last watched video.
-    const marked = setWatched(base, withSpecial, 'tt2934286:1:6', true);
-    check(marked && marked.startsWith('tt2934286:1:6:7:'), 'marking ep 6 moves anchor to ep 6 at length 7');
-    const reread = parseWatched(marked, withSpecial);
-    equal(withSpecial.map(id => getWatched(reread, withSpecial, id)), [false, true, true, true, true, true, true],
+    equal(setWatched(base, withSpecial, 'tt2934286:1:6', true), null, 'never rewrite a shifted view');
+    const exact = withSpecial.slice(1).concat(['tt2934286:1:7', 'tt2934286:1:8', 'tt2934286:1:9']);
+    const marked = setWatched(base, exact, 'tt2934286:1:6', true);
+    check(marked && marked.startsWith('tt2934286:1:6:6:'), 'marking ep 6 moves anchor to ep 6 at length 6');
+    const reread = parseWatched(marked, exact);
+    equal(exact.map(id => getWatched(reread, exact, id)), [true, true, true, true, true, true, false, false, false],
         'marking one episode changes only that one');
-    const unmarked = setWatched(marked, withSpecial, 'tt2934286:1:6', false);
-    check(unmarked && unmarked.startsWith('tt2934286:1:5:6:'), 'unmarking last watched moves anchor back to ep 5');
-    equal(withSpecial.map(id => getWatched(parseWatched(unmarked, withSpecial), withSpecial, id)),
-        [false, true, true, true, true, true, false], 'unmarking one episode changes only that one');
+    const unmarked = setWatched(marked, exact, 'tt2934286:1:6', false);
+    check(unmarked && unmarked.startsWith('tt2934286:1:5:5:'), 'unmarking last watched moves anchor back to ep 5');
+    equal(exact.map(id => getWatched(parseWatched(unmarked, exact), exact, id)),
+        [true, true, true, true, true, false, false, false, false], 'unmarking one episode changes only that one');
 
     // Damaged, truncated, bad-checksum, zip-bomb, oversized and missing-anchor bitfields are unreadable and never overwritten.
     const badInputs = [
@@ -161,7 +163,7 @@ function providerBitfieldAndS7() {
         { _id: 'tt2934286', name: 'Example Show', type: 'series', poster: null, posterShape: 'poster', removed: false, temp: false,
             _ctime: '2025-01-01T00:00:00Z', _mtime: '2025-05-10T00:00:00Z', behaviorHints: hints,
             state: Object.assign({}, blank, { video_id: 'tt2934286:1:6', timeOffset: 120000, duration: 2400000,
-                lastWatched: '2025-05-15T00:00:00Z', watched: 'tt2934286:1:5:5:eJyTZwAAAEAAIA==' }) },
+                lastWatched: '2025-05-15T00:00:00Z', watched: 'tt2934286:1:5:5:eJyTBwAAIAAg' }) },
         { _id: 'tt9001', name: 'Damaged Show', type: 'series', poster: null, posterShape: 'poster', removed: false, temp: false,
             _ctime: '2025-01-01T00:00:00Z', _mtime: '2025-05-10T00:00:00Z', behaviorHints: hints,
             state: Object.assign({}, blank, { video_id: 'tt9001:1:1', timeOffset: 60000, watched: 'tt9001:1:1:1:!!!corrupt!!!' }) }
@@ -195,21 +197,21 @@ function providerBitfieldAndS7() {
         const byId = new Map(page.items.map(entry => [JSON.parse(entry.id)[1], entry]));
         equal([byId.get('tt2934286:1:1').played, byId.get('tt2934286:1:5').played, byId.get('tt2934286:1:6').played,
             byId.get('tt2934286:1:7').played], [true, true, false, false], 'S2: episodes list reflects watched bitfield');
-        // Mark ep 7 watched (not the current ep 6): only ep 7 changes, ep 6 progress stays, S7 updates lastWatched to ep 7 release date (later than May 15).
+        // Mark ep 7 watched (not the current ep 6). Only the tick changes.
         return source.played({ itemId: ep('tt2934286', 7), value: true }, host);
     }).then(() => {
         const put = puts[puts.length - 1];
         equal([put.state.video_id, put.state.timeOffset, put.state.lastWatched],
-            ['tt2934286:1:6', 120000, '2025-07-01T00:00:00Z'],
-            'S2+S7: marking ep 7 preserves current resume pointer and updates lastWatched to later release date');
+            ['tt2934286:1:6', 120000, '2025-05-15T00:00:00Z'],
+            'marking ep 7 preserves the current position and date');
         const ids = sortedVideoIds(seriesMeta.videos);
         const parsed = parseWatched(put.state.watched, ids);
         equal(ids.map(id => getWatched(parsed, ids, id)), [true, true, true, true, true, false, true],
             'S2: marking ep 7 changes only ep 7 in bitfield');
-        // Mark ep 1 watched again (earlier release date 2025-01-01): S7 keeps newer lastWatched 2025-07-01.
+        // Mark ep 1 watched again (earlier release date 2025-01-01): S7 keeps newer lastWatched 2025-05-15.
         return source.played({ itemId: ep('tt2934286', 1), value: true }, host);
     }).then(() => {
-        equal(puts[puts.length - 1].state.lastWatched, '2025-07-01T00:00:00Z', 'S7: earlier release date does not move lastWatched backward');
+        equal(puts[puts.length - 1].state.lastWatched, '2025-05-15T00:00:00Z', 'S7: earlier release date does not move lastWatched backward');
         // Unmark ep 7: only ep 7 becomes false, lastWatched stays put.
         return source.played({ itemId: ep('tt2934286', 7), value: false }, host);
     }).then(() => {
@@ -217,7 +219,7 @@ function providerBitfieldAndS7() {
         const ids = sortedVideoIds(seriesMeta.videos);
         equal(ids.map(id => getWatched(parseWatched(put.state.watched, ids), ids, id)),
             [true, true, true, true, true, false, false], 'S2: unmarking ep 7 clears only ep 7');
-        equal(put.state.lastWatched, '2025-07-01T00:00:00Z', 'S7: unmarking leaves lastWatched unchanged');
+        equal(put.state.lastWatched, '2025-05-15T00:00:00Z', 'S7: unmarking leaves lastWatched unchanged');
         // Marking current ep 6 watched sets ep 6 bit AND advances pointer to ep 7 with timeOffset 1.
         return source.played({ itemId: ep('tt2934286', 6), value: true }, host);
     }).then(() => {
@@ -231,12 +233,14 @@ function providerBitfieldAndS7() {
     }).then(page => {
         equal([page.items[0].played, page.items[1].played], [undefined, undefined], 'damaged bitfield reads as unknown');
         const writes = puts.length;
-        return rejects(() => source.played({ itemId: ep('tt9001', 2), value: true }, host), 'library_item_unusable')
+        return rejects(() => source.played({ itemId: ep('tt9001', 2), value: true }, host), 'invalid_request')
             .then(() => equal(puts.length, writes, 'damaged bitfield is never overwritten'));
     }).then(() => {
-        // Playback stop past 90% sets ep 7 bit in watched as well.
-        return source.report({ event: 'start', itemId: ep('tt2934286', 7), positionTicks: '100000000' }, host)
-            .then(() => source.report({ event: 'stop', itemId: ep('tt2934286', 7), positionTicks: '22000000000' }, host));
+        // More than 70% played, with a real delta and a dated stop.
+        library.find(record => record._id === 'tt2934286').state.timeWatched = 1700000;
+        const play = (event, ticks) => source.report({ event: event, itemId: ep('tt2934286', 7), deviceAt: Date.now(),
+            runtimeTicks: '24000000000', positionTicks: ticks }, host);
+        return play('start', '100000000').then(() => play('stop', '22000000000'));
     }).then(() => {
         const put = puts[puts.length - 1], ids = sortedVideoIds(seriesMeta.videos);
         equal(ids.map(id => getWatched(parseWatched(put.state.watched, ids), ids, id)),

@@ -44,7 +44,7 @@ const library = [
     { _id: 'tt002', name: 'alpha Series', type: 'series', poster: 'https://images.example/alpha.jpg', posterShape: 'poster',
         removed: false, temp: false, _ctime: '2026-01-03T00:00:00Z', _mtime: '2026-03-05T00:00:00Z', behaviorHints: hints, state: state({
             lastWatched: '2026-03-05T00:00:00Z', timeWatched: 100000, timeOffset: 120000, overallTimeWatched: 900000,
-            timesWatched: 1, duration: 2400000, video_id: 'tt002:1:2', watched: 'tt002:1:2:2:eJyTZwAAAEAAIA==' }) },
+            timesWatched: 1, duration: 2400000, video_id: 'tt002:1:2', watched: 'tt002:1:2:1:eJxjBAAAAgAC' }) },
     { _id: 'tt003', name: 'Gamma Film', type: 'movie', poster: null, posterShape: 'poster', removed: false, temp: false,
         _ctime: '2026-01-01T00:00:00Z', _mtime: '2026-01-01T00:00:00Z', behaviorHints: hints, state: { timesWatched: 2, flaggedWatched: 1 } },
     { _id: 'tt004', name: 'Removed Film', type: 'movie', poster: null, posterShape: 'poster', removed: true, temp: false,
@@ -82,7 +82,7 @@ function ticks(count) {
 }
 function flush() { return ticks(50); }
 function copy(value) { return JSON.parse(JSON.stringify(value)); }
-function reply(data, status) { return { status: status || 200, body: JSON.stringify(data) }; }
+function reply(data, status) { return { status: status || 200, headers: { date: new Date(Date.now()).toUTCString() }, body: JSON.stringify(data) }; }
 function nodes(value) {
     let count = 1;
     if (Array.isArray(value)) value.forEach(entry => { count += nodes(entry); });
@@ -406,11 +406,11 @@ function progressWrites() {
         return source.played({ itemId: film, value: true }, f.host);
     }).then(() => {
         equal([last().state.timesWatched, last().state.flaggedWatched, last().state.timeOffset], [1, 1, 0], 'marked watched');
-        return source.report({ event: 'start', itemId: episode, positionTicks: '100000000' }, f.host);
+        return source.report({ event: 'start', itemId: episode, deviceAt: now, positionTicks: '100000000' }, f.host);
     }).then(() => {
         const item = last();
         equal([item._id, item.state.video_id, item.state.timeWatched, item.state.overallTimeWatched, item.state.timeOffset,
-            item.state.watched], ['tt002', 'tt002:1:3', 0, 1000000, 10000, 'tt002:1:2:2:eJyTZwAAAEAAIA=='], 'next episode recorded on its series');
+            item.state.watched], ['tt002', 'tt002:1:3', 0, 1000000, 10000, 'tt002:1:2:1:eJxjBAAAAgAC'], 'next episode recorded on its series');
         const writes = f.puts.length;
         return source.played({ itemId: JSON.stringify(['series', 'tt002:1:2', 'tt002']), value: true }, f.host)
             .then(() => equal([f.puts.length, last().state.video_id, last().state.timeOffset], [writes + 1, 'tt002:1:3', 10000],
@@ -467,9 +467,9 @@ function writesReadServer() {
             'an entry missing from the cached library is updated, not replaced by a blank one');
         entry('tt003').name = null;
         const writes = f.puts.length;
-        return rejects(() => source.played({ itemId: JSON.stringify(['movie', 'tt003']), value: true }, f.host), 'library_item_unusable')
+        return rejects(() => source.played({ itemId: JSON.stringify(['movie', 'tt003']), value: true }, f.host), 'invalid_request')
             .then(() => rejects(() => source.report({ event: 'start', itemId: JSON.stringify(['movie', 'tt003']), positionTicks: '0' }, f.host),
-                'library_item_unusable'))
+                'invalid_request'))
             .then(() => equal(f.puts.length, writes, 'an entry Spool cannot read is never overwritten'));
     });
 }
