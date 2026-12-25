@@ -813,7 +813,10 @@ export function createSource(configuration, sourceHost) {
         if (declared.httpMetadata === true) offers.httpMetadata = true;
         if (config.account && declared.userState === true) offers.userState = true;
         if (config.account && declared.reporting === true) offers.reporting = true;
-        if (declared.search === true && catalogs(true).length) offers.search = true;
+        if (declared.search === true && catalogs(true).length) {
+            offers.search = true;
+            if (declared.searchItemTypes === true) offers.searchItemTypes = true;
+        }
         if (declared.downloads === true && config.addons.some(addon => addon.manifest.resources.some(resource =>
             (typeof resource === 'string' ? resource : resource.name) === 'stream'))) offers.downloads = true;
         return offers;
@@ -828,8 +831,10 @@ export function createSource(configuration, sourceHost) {
     function catalogPage(args, host, search, reuse) {
         const snapshot = config;
         const all = catalogs(search);
-        const selected = args.parentId ? all.filter(row => catalogId(row) === args.parentId) : all;
+        let selected = args.parentId ? all.filter(row => catalogId(row) === args.parentId) : all;
         if (args.parentId && !selected.length) fail('catalog_unavailable');
+        if (search && Array.isArray(args.includeItemTypes))
+            selected = selected.filter(row => args.includeItemTypes.includes(seriesType(row.catalog.type)));
         const limit = Math.max(1, bounded(args.limit, 100, 50));
         // A skip catalogue's cursor names the add-on's page (its skip) and how far into it the host has read.
         let index = 0, offset = 0, previous, within = 0;

@@ -135,6 +135,35 @@ function rowTitles() {
         'Shelf · Constructor · Odd'], 'manual library titles');
 }
 
+function searchItemTypesContract() {
+    const f = staticHost();
+    f.host.capabilities.searchItemTypes = true;
+    const addon = {
+        url: site + '/manifest.json',
+        manifest: {
+            id: 'test.search', name: 'Searchable', version: '1.0.0', types: ['movie', 'series'],
+            resources: ['catalog'], catalogs: [
+                { type: 'movie', id: 'films', extra: [{ name: 'search', isRequired: true }] },
+                { type: 'series', id: 'shows', extra: [{ name: 'search', isRequired: true }] }
+            ]
+        }
+    };
+    f.files['/stremio-classics/catalog/movie/films/search=pilot.json'] = { metas: [{ id: 'm1', type: 'movie', name: 'Pilot Film' }] };
+    f.files['/stremio-classics/catalog/series/shows/search=pilot.json'] = { metas: [{ id: 's1', type: 'series', name: 'Pilot Show' }] };
+    const source = createSource({ addons: [addon], approvedOrigins: [pages] }, f.host);
+    const legacy = createSource({ addons: [addon], approvedOrigins: [pages] }, { capabilities: { search: true }, emit: () => {} });
+    check(source.describe().capabilities.searchItemTypes === true && !legacy.describe().capabilities.searchItemTypes,
+        'searchItemTypes is offered only when host declares it');
+    return Promise.resolve(source.search({ query: 'pilot', limit: 10, includeItemTypes: ['Episode'] }, f.host)).then(episodes => {
+        equal([episodes.items, episodes.exhausted, f.requests.length], [[], true, 0],
+            'episode search skips non-episode catalogues with zero HTTP calls');
+        return source.search({ query: 'pilot', limit: 10, includeItemTypes: ['Movie'] }, f.host);
+    }).then(movies => {
+        equal(movies.items.map(entry => entry.title), ['Pilot Film'], 'movie search hits only movie catalogues');
+        equal(paths(f, '/catalog/'), ['/catalog/movie/films/search=pilot.json'], 'series catalogue is not requested');
+    });
+}
+
 export function runCatalogueContract() {
-    return sequence([staticHostCatalogue, staticHostPaging, rowTitles], run => run());
+    return sequence([staticHostCatalogue, staticHostPaging, rowTitles, searchItemTypesContract], run => run());
 }

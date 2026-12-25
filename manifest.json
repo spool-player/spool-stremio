@@ -16,6 +16,9 @@
     "userState",
     "reporting"
   ],
+  "optionalCapabilities": [
+    "searchItemTypes"
+  ],
   "origins": [
     "https://api.strem.io"
   ],
