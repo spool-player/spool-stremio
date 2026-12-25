@@ -4,8 +4,21 @@ import { createSource } from '../logic/provider.mjs';
 
 const api = 'https://api.strem.io/api/', authKey = 'example-session-key', addon = 'https://addon.example';
 const film = JSON.stringify(['movie', 'tt1001']), unsaved = JSON.stringify(['movie', 'tt1002']);
-const manifest = { id: 'example.addon', name: 'Example Add-on', version: '1.0.0', resources: ['meta'], types: ['movie'],
+const show = JSON.stringify(['series', 'tt2001']), unsavedShow = JSON.stringify(['series', 'tt2002']);
+const ep = (s, n) => JSON.stringify(['series', s + ':1:' + n, s]);
+const manifest = { id: 'example.addon', name: 'Example Add-on', version: '1.0.0', resources: ['meta'], types: ['movie', 'series'],
     idPrefixes: ['tt'], catalogs: [] };
+const metas = {
+    tt1002: { id: 'tt1002', type: 'movie', name: 'Example Unsaved Film', runtime: '90 min' },
+    tt2001: { id: 'tt2001', type: 'series', name: 'Example Series', videos: [
+        { id: 'tt2001:1:1', season: 1, episode: 1, title: 'One', released: '2025-01-01T00:00:00Z' },
+        { id: 'tt2001:1:2', season: 1, episode: 2, title: 'Two', released: '2025-01-08T00:00:00Z' },
+        { id: 'tt2001:1:3', season: 1, episode: 3, title: 'Three', released: '2099-01-01T00:00:00Z' }
+    ] },
+    tt2002: { id: 'tt2002', type: 'series', name: 'Example Unsaved Series', videos: [
+        { id: 'tt2002:1:1', season: 1, episode: 1, title: 'Pilot', released: '2025-01-01T00:00:00Z' }
+    ] }
+};
 const blank = { lastWatched: null, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0, flaggedWatched: 0,
     duration: 0, video_id: null, watched: null, noNotif: false };
 const hints = { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false };
@@ -21,14 +34,21 @@ function flush() {
     for (let index = 0; index < 50; ++index) chain = chain.then(() => undefined);
     return chain;
 }
+function rejects(run, code) {
+    return Promise.resolve().then(run).then(() => { throw new Error('progress contract: expected ' + code); },
+        error => equal(error.message, code, 'expected ' + code));
+}
 const seconds = value => String(value * 10000000);
 
-// One signed-in account with one saved film. `failing` names the request that fails, as the host fails it.
+// One signed-in account with one saved film and one saved series. `failing` names the request that fails, as the host fails it.
 function fixture() {
     const f = { now: 1800000000000, requests: [], puts: [], logs: [], failing: '', library: [
         { _id: 'tt1001', name: 'Example Film', type: 'movie', poster: null, posterShape: 'poster', removed: false, temp: false,
             _ctime: '2026-01-01T00:00:00Z', _mtime: '2026-01-01T00:00:00Z', behaviorHints: hints,
-            state: Object.assign({}, blank, { video_id: 'tt1001', duration: 6000000 }) }] };
+            state: Object.assign({}, blank, { video_id: 'tt1001', duration: 6000000 }) },
+        { _id: 'tt2001', name: 'Example Series', type: 'series', poster: null, posterShape: 'poster', removed: false, temp: false,
+            _ctime: '2026-01-01T00:00:00Z', _mtime: '2026-01-01T00:00:00Z', behaviorHints: hints,
+            state: Object.assign({}, blank, { video_id: 'tt2001:1:1', duration: 2400000, timeOffset: 600000 }) }] };
     f.host = {
         capabilities: { originGrants: true, httpMetadata: true, userState: true, reporting: true },
         emit: () => undefined,
@@ -37,7 +57,8 @@ function fixture() {
             f.requests.push(url.startsWith(api) ? url.slice(api.length) : 'meta');
             if (url.startsWith(addon + '/meta/')) {
                 if (f.failing === 'lookup') return Promise.reject('network_error');
-                return Promise.resolve(reply({ meta: { id: 'tt1002', type: 'movie', name: 'Example Unsaved Film' } }));
+                const id = decodeURIComponent(url.split('/').pop().slice(0, -5));
+                return Promise.resolve(metas[id] ? reply({ meta: metas[id] }) : reply({}, 404));
             }
             if (!url.startsWith(api)) return Promise.resolve(reply({}, 404));
             const method = url.slice(api.length), body = JSON.parse(request.body);
@@ -45,7 +66,7 @@ function fixture() {
                 return Promise.resolve(reply({ result: { addons: [{ transportUrl: addon + '/manifest.json', manifest: manifest }] } }));
             if (method === 'datastoreGet') {
                 if (f.failing === 'read') return Promise.reject('network_error');
-                return Promise.resolve(reply({ result: f.library.filter(entry => body.ids.includes(entry._id)) }));
+                return Promise.resolve(reply({ result: body.all ? f.library : f.library.filter(entry => body.ids.includes(entry._id)) }));
             }
             if (method === 'datastorePut') {
                 if (f.failing === 'write') return Promise.reject('network_error');
@@ -172,7 +193,45 @@ function warningSteps() {
     })), Promise.resolve());
 }
 
+// Writes that wrote nothing fail; progress and played create temporary records or move the series pointer.
+function writesCreateMoveOrFail() {
+    return scenario(f => f.source.progress({ itemId: unsaved, positionTicks: seconds(120) }, f.host).then(() => {
+        const created = f.puts[f.puts.length - 1];
+        equal([created._id, created.removed, created.temp, created.state.video_id, created.state.timeOffset],
+            ['tt1002', true, true, 'tt1002', 120000], 'progress outside the library creates a temporary record');
+        if (!created.state.lastWatched) throw new Error('progress contract: progress sets lastWatched');
+        return f.source.browse({ parentId: 'library', limit: 20 }, f.host);
+    }).then(page => {
+        equal(page.items.some(entry => entry.id === unsaved), false, 'temporary records stay out of the saved library');
+        return f.source.progress({ itemId: ep('tt2001', 2), positionTicks: seconds(90) }, f.host);
+    }).then(() => {
+        const moved = f.puts[f.puts.length - 1];
+        equal([moved._id, moved.state.video_id, moved.state.timeOffset, moved.removed],
+            ['tt2001', 'tt2001:1:2', 90000, false], 'progress for another episode moves the series record');
+        return f.source.played({ itemId: ep('tt2002', 1), value: true }, f.host);
+    }).then(() => {
+        const created = f.puts[f.puts.length - 1];
+        equal([created._id, created.removed, created.temp, created.state.video_id, created.state.flaggedWatched, created.state.timesWatched],
+            ['tt2002', true, true, 'tt2002:1:1', 1, 1], 'played for an unsaved episode creates a temporary series record');
+        return f.source.played({ itemId: ep('tt2001', 1), value: true }, f.host);
+    }).then(() => {
+        const moved = f.puts[f.puts.length - 1];
+        equal([moved._id, moved.state.video_id, moved.state.flaggedWatched, moved.state.timeOffset],
+            ['tt2001', 'tt2001:1:1', 1, 0], 'played for another episode moves the series record');
+        const writes = f.puts.length;
+        return rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9999']), positionTicks: '0' }, f.host), 'item_not_found')
+            .then(() => rejects(() => f.source.progress({ itemId: ep('tt2001', 2), positionTicks: '0' }, f.host), 'item_not_found'))
+            .then(() => rejects(() => f.source.played({ itemId: JSON.stringify(['movie', 'tt9999']), value: false }, f.host), 'item_not_found'))
+            .then(() => rejects(() => f.source.played({ itemId: ep('tt2001', 2), value: false }, f.host), 'item_not_found'))
+            .then(() => rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9999']), positionTicks: seconds(60) }, f.host), 'metadata_unavailable'))
+            .then(() => {
+                f.failing = 'lookup';
+                return rejects(() => f.source.progress({ itemId: JSON.stringify(['movie', 'tt9998']), positionTicks: seconds(60) }, f.host), 'network_error');
+            }).then(() => equal(f.puts.length, writes, 'failed writes never put anything'));
+    }));
+}
+
 export function runProgressContract() {
-    return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps]
+    return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps, writesCreateMoveOrFail]
         .reduce((chain, run) => chain.then(() => run()), Promise.resolve());
 }

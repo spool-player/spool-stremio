@@ -1393,7 +1393,8 @@ export function createSource(configuration, sourceHost) {
             .catch(step('read'))).then(found => {
             return found || (create ? freshRecord(target, host).catch(step('lookup')) : undefined);
         }).then(record => {
-            if (!record || config.account !== session) return undefined;
+            if (config.account !== session) fail('configuration_changed');
+            if (!record) return undefined;
             const updated = JSON.parse(JSON.stringify(record));
             updated.state = Object.assign(blankState(), updated.state);
             if (change(updated, updated.state, target) === false) return undefined;
@@ -1430,10 +1431,13 @@ export function createSource(configuration, sourceHost) {
         if (paused && last.saved) return false;
         return now - last.at >= progressWriteMs;
     }
+    function videoOf(record, target) {
+        return target.video || (object(record.behaviorHints) && identifier(record.behaviorHints.defaultVideoId)
+            ? record.behaviorHints.defaultVideoId : record._id);
+    }
     // Mirrors stremio-core's player bookkeeping; credits (last 10%) clear the position on stop.
     function playback(record, state, target, position, elapsed, stop) {
-        const video = target.video || (object(record.behaviorHints) && identifier(record.behaviorHints.defaultVideoId)
-            ? record.behaviorHints.defaultVideoId : record._id);
+        const video = videoOf(record, target);
         state.lastWatched = new Date().toISOString();
         if (!nextVideo(state, video)) {
             const delta = Math.min(Math.max(0, position - milliseconds(state.timeOffset)), elapsed);
@@ -1724,27 +1728,41 @@ export function createSource(configuration, sourceHost) {
         },
         progress: (args, host) => {
             const position = positionMs(args.positionTicks);
-            return writeLibrary(args.itemId, host, false, (record, state, target) => {
-                if (target.video && state.video_id !== target.video) return false;
-                state.timeOffset = position;
-            }).then(() => ({}));
+            return writeLibrary(args.itemId, host, position > 0, (record, state, target) => {
+                if (position > 0) {
+                    nextVideo(state, videoOf(record, target));
+                    if (!milliseconds(state.duration) && runtimeOf(target)) state.duration = runtimeOf(target);
+                    state.timeOffset = position;
+                    state.lastWatched = new Date().toISOString();
+                    if (record.temp && !milliseconds(state.timesWatched)) record.removed = true;
+                    if (record.removed) record.temp = true;
+                } else {
+                    if (target.video && state.video_id !== target.video) fail('item_not_found');
+                    state.timeOffset = 0;
+                }
+            }).then(written => {
+                if (!written) fail('item_not_found');
+                return {};
+            });
         },
         played: (args, host) => {
             if (typeof args.value !== 'boolean') fail('invalid_value');
             return writeLibrary(args.itemId, host, args.value, (record, state, target) => {
-                // The series entry tracks one episode's progress. Per-episode marks live in Stremio's
-                // watched bitfield, which is not written, so another episode leaves the entry alone.
-                if (target.video && state.video_id !== target.video) return false;
                 if (args.value) {
+                    nextVideo(state, videoOf(record, target));
                     if (!target.video || !milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
                     state.flaggedWatched = 1;
                     state.lastWatched = new Date().toISOString();
                 } else {
+                    if (target.video && state.video_id !== target.video) fail('item_not_found');
                     if (!target.video) state.timesWatched = 0;
                     state.flaggedWatched = 0;
                 }
                 state.timeOffset = 0;
-            }).then(() => ({}));
+            }).then(written => {
+                if (!written) fail('item_not_found');
+                return {};
+            });
         },
         // Stremio has no separate favourites: its library is the saved list, so favourite means in the library.
         favorite: (args, host) => {
