@@ -346,7 +346,8 @@ const cases = {
             const state = series(f).state;
             check(reply.results.length === 3 && ticked(f) === 'tt2001:1:1,tt2001:1:2');
             check(state.video_id === 'tt2001:1:3' && state.timeOffset === 1 && state.timesWatched === 2);
-            check(f.library.find(entry => entry._id === 'tt1001').state.timesWatched === 1);
+            // The film and the series were each written once.
+            check(f.library.find(entry => entry._id === 'tt1001').state.timesWatched === 1 && f.puts.length === 2);
         });
     },
     // The stop arrived and only the mark is missing: its date is before the entry's, which this very play made.

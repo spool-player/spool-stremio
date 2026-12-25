@@ -1600,8 +1600,9 @@ export function createSource(configuration, sourceHost) {
             if (error.message !== 'invalid_request') throw error;
         }
         const recorded = changed > at - lateSlackMs;
-        // It came before, and its answer was lost.
+        // It came before, and its answer was lost: the series moved on from it, or the film or last episode is at its end.
         if (recorded && other && episode && getWatched(episode.parsed, episode.ids, video)) return 'applied';
+        if (recorded && play.played && !other && byPlay && milliseconds(state.flaggedWatched) && !milliseconds(state.timeOffset)) return 'applied';
         // Its own stop is what changed the entry; at most the mark is missing.
         const stopped = recorded && changed < at + lateSlackMs && byPlay && !other && Math.abs(milliseconds(state.timeOffset) - play.position) < 1000;
         if (stopped && !play.played) return 'applied';
