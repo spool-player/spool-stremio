@@ -329,8 +329,32 @@ function olderHostCompatibility() {
     });
 }
 
+// Point 5: datePlayed on series and episode details/listings, and S6 Continue Watching sorted by _mtime.
+function datePlayedAndOrder() {
+    return scenario(f => {
+        f.library[0]._mtime = '2026-04-05T00:00:00Z';
+        f.library[0].state.timeOffset = 300000;
+        f.library[0].state.lastWatched = '2026-04-01T00:00:00Z';
+        f.library[1]._mtime = '2026-04-02T00:00:00Z';
+        f.library[1].state.lastWatched = '2026-04-04T00:00:00Z';
+        return Promise.all([
+            f.source.details({ itemId: show }, f.host),
+            f.source.details({ itemId: ep('tt2001', 1) }, f.host),
+            f.source.episodes({ seriesId: show, limit: 10 }, f.host),
+            f.source.resume({ limit: 10 }, f.host)
+        ]).then(([seriesDetails, epDetails, epList, resume]) => {
+            equal(seriesDetails.item.datePlayed, '2026-04-04T00:00:00Z', 'series details carry datePlayed');
+            equal(epDetails.item.datePlayed, '2026-04-04T00:00:00Z', 'episode details carry datePlayed');
+            equal([epList.items[0].datePlayed, epList.items[0].resumeTicks], ['2026-04-04T00:00:00Z', 6000000000],
+                'episodes listing carries current episode state and datePlayed');
+            equal(resume.items.map(entry => entry.id), [film, ep('tt2001', 1)],
+                'S6: Continue Watching sorts by _mtime ahead of lastWatched');
+        });
+    });
+}
+
 export function runProgressContract() {
     return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps,
-        writesCreateMoveOrFail, finishedEpisodeAdvances, reasonAndRuntimeTicks, olderHostCompatibility]
+        writesCreateMoveOrFail, finishedEpisodeAdvances, reasonAndRuntimeTicks, olderHostCompatibility, datePlayedAndOrder]
         .reduce((chain, run) => chain.then(() => run()), Promise.resolve());
 }

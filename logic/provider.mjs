@@ -1330,6 +1330,12 @@ export function createSource(configuration, sourceHost) {
             return localPage(rows, args, row => libraryEntry(row.record));
         });
     }
+    function applyEpisodeState(result, record, videoId) {
+        if (!record || record.type !== 'series' || record.state.video_id !== videoId) return result;
+        const state = record.state;
+        return defined(result, { resumeTicks: milliseconds(state.timeOffset) > 1 ? ticks(state.timeOffset) : undefined,
+            played: milliseconds(state.flaggedWatched) > 0 || undefined, datePlayed: isoDate(state.lastWatched) });
+    }
     function withLibrary(value, itemId, host) {
         let target;
         try { target = libraryTarget(itemId); } catch (_) { return Promise.resolve(value); }
@@ -1338,13 +1344,12 @@ export function createSource(configuration, sourceHost) {
             const record = items.get(target.id);
             if (!record || record.type !== target.type) return value;
             const state = record.state, result = Object.assign({}, value);
-            if (target.video) return state.video_id !== target.video ? result
-                : defined(result, { resumeTicks: milliseconds(state.timeOffset) > 1 ? ticks(state.timeOffset) : undefined,
-                    played: milliseconds(state.flaggedWatched) > 0 || undefined });
+            if (target.video) return applyEpisodeState(result, record, target.video);
             result.favorite = !record.removed;
             if (!result.runtimeTicks) defined(result, { runtimeTicks: ticks(state.duration) });
+            defined(result, { datePlayed: isoDate(state.lastWatched) });
             if (record.type !== 'series') defined(result, { played: watched(record), playCount: milliseconds(state.timesWatched),
-                resumeTicks: ticks(state.timeOffset), datePlayed: isoDate(state.lastWatched) });
+                resumeTicks: ticks(state.timeOffset) });
             return result;
         }, error => {
             // Metadata stays usable without the library; Continue Watching reports an expired session.
@@ -1461,7 +1466,7 @@ export function createSource(configuration, sourceHost) {
             items.forEach(record => {
                 if (record.type !== 'other' && !live(record) && (!record.removed || record.temp)
                     && milliseconds(record.state.timeOffset) > 0 && isNextUp(record) === upcoming)
-                    rows.push({ record: record, at: time(record.state.lastWatched) || time(record._mtime) });
+                    rows.push({ record: record, at: time(record._mtime) || time(record.state.lastWatched) });
             });
             rows.sort((a, b) => b.at - a.at);
             return localPage(rows, args, row => resumeEntry(row.record, upcoming));
@@ -1839,7 +1844,12 @@ export function createSource(configuration, sourceHost) {
             const season = args.seasonId ? unpack(args.seasonId, 2) : null;
             if (season && (season.length !== 2 || season[0] !== args.seriesId || episodeNumber(season[1]) === undefined)) fail('invalid_item_id');
             const videos = episodesOf(value).filter(entry => !season || episodeNumber(entry.season) === Number(season[1]));
-            return localPage(videos, args, entry => episodeItem(entry, value, args.seriesId));
+            const series = unpack(args.seriesId, 2)[1];
+            const loaded = config.account ? libraryItems(host).then(items => items.get(series), error => {
+                if (cancelled(error)) throw error;
+                return undefined;
+            }) : Promise.resolve(undefined);
+            return loaded.then(record => localPage(videos, args, entry => applyEpisodeState(episodeItem(entry, value, args.seriesId), record, entry.id)));
         }),
         // With nothing playable, connect names the first add-on host to allow, for the picker to ask at once.
         streams: (args, host) => streamList(args, host, true).then(rows => {
