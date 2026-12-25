@@ -669,7 +669,7 @@ export function createSource(configuration, sourceHost) {
         skipped: saved ? skippedList(stored.skipped) : [] };
     const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map(), catalogues = new Map();
     const writes = new Map(), reports = new Map();
-    let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false, accountOrder = [];
+    let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false, accountOrder = [], orderFailed = false;
     let library = { account: null, items: undefined, fetched: 0, pending: undefined };
     function current(snapshot) {
         if (config !== snapshot) fail('configuration_changed');
@@ -1277,6 +1277,8 @@ export function createSource(configuration, sourceHost) {
                 state.items = items;
                 state.fetched = Date.now();
                 state.pending = undefined;
+                // The account answers again.
+                if (orderFailed) starting = start();
                 return items;
             }, error => {
                 state.pending = undefined;
@@ -1377,7 +1379,7 @@ export function createSource(configuration, sourceHost) {
         let target;
         try { target = libraryTarget(itemId); } catch (_) { return Promise.resolve(value); }
         if (!config.account || !value) return Promise.resolve(value);
-        return (target.video ? starting : Promise.resolve()).then(() => snapshot || libraryItems(host)).then(items => {
+        return Promise.resolve(snapshot || libraryItems(host)).then(items => target.video ? starting.then(() => items) : items).then(items => {
             const record = items.get(target.id);
             if (!record || record.type !== target.type) return value;
             const state = record.state, result = Object.assign({}, value);
@@ -1443,7 +1445,7 @@ export function createSource(configuration, sourceHost) {
         const next = previous.catch(() => {}).then(() => {
             active();
             if (!marks || !target.video && target.season === undefined) return undefined;
-            return starting.then(() => accountOrder.length || refresh(network(host)))
+            return starting.then(() => accountOrder.length || refresh(network(host)).catch(step('read')))
                 .then(() => meta({ itemId: key([target.type, target.id]) }, host, true)).then(value => { parent = value; }, error => {
                     if (!['metadata_unavailable', 'invalid_metadata'].includes(error.message)) throw error;
                     if (marks !== 'late') fail('invalid_request');
@@ -1622,8 +1624,8 @@ export function createSource(configuration, sourceHost) {
     }
     // The late plays of one library entry, oldest first, in one write. It gets the date of the last play, as Stremio's apps
     // date what they did offline: what happened after that, here or elsewhere, still counts as newer.
-    function latePlays(plays, host, results) {
-        const marked = plays.find(play => play.played && play.target.video);
+    function latePlays(plays, host) {
+        const results = [], marked = plays.find(play => play.played && play.target.video);
         return writeLibrary((marked || plays[0]).itemId, host, true, (record, state, target, now, exists, parent) => {
             const found = exists ? time(record._mtime) : 0;
             let changed = found, written = false;
@@ -1631,16 +1633,23 @@ export function createSource(configuration, sourceHost) {
                 const at = serverTime(play.deviceAt, time(now)), result = latePlay(record, state, play, at, changed, now, parent);
                 if (result === 'moved') changed = Math.max(changed, at);
                 written = written || result === 'moved' || result === 'ticked';
-                results[play.index] = ['moved', 'ticked'].includes(result) ? 'applied' : result;
+                results.push(['moved', 'ticked'].includes(result) ? 'applied' : result);
             });
             // Stremio's apps fetch an entry only when its date is a whole second later than theirs.
             return written ? Math.max(changed, found && found + 1000) : 'settled';
-        }, undefined, marked && 'late');
+        }, undefined, marked && 'late').then(() => results);
     }
     // Ticks need the account's add-on order, so whatever shows or writes them waits until this has ended.
-    const starting = !config.account ? Promise.resolve() : Promise.resolve().then(() => refresh(sourceHost)).catch(error => {
-        if (error.message !== 'configuration_changed') log(sourceHost, 'warn', 'Stremio add-on refresh failed', { code: error.message });
-    });
+    // After a failure, such as a start offline, the next library the account sends starts it again.
+    function start() {
+        orderFailed = false;
+        return Promise.resolve().then(() => refresh(sourceHost)).catch(error => {
+            if (error.message === 'configuration_changed') return;
+            orderFailed = !accountOrder.length;
+            log(sourceHost, 'warn', 'Stremio add-on refresh failed', { code: error.message });
+        });
+    }
+    let starting = config.account ? start() : Promise.resolve();
     return {
         describe: () => ({ capabilities: capabilities() }),
         // A reconnect draft holds the saved account, which QML must not see.
@@ -1945,24 +1954,40 @@ export function createSource(configuration, sourceHost) {
                         position: positionMs(play.positionTicks), duration: play.runtimeTicks ? positionMs(play.runtimeTicks) : 0 });
                 } catch (_) { results[index] = 'rejected'; }
             });
-            let failure;
+            let failure, failed = 0, answered = false, over = false;
             const never = ['invalid_request', 'invalid_item_id', 'metadata_unavailable', 'invalid_metadata', 'http_400', 'http_413', 'http_422'];
-            // An operation has 15 seconds, so four entries at once. What is written before it fails is known when it comes again.
-            return pool(Array.from(entries.values()), 4, plays => {
-                // One add-on that does not answer stops only its own title.
-                if (failure && failure.step !== 'lookup') return undefined;
+            const signedOut = () => !!failure && failure.message === 'http_401';
+            // Four entries at once, as an operation has 15 seconds.
+            const told = pool(Array.from(entries.values()), 4, plays => {
+                // After four failures in a row it is the account that is out of reach, not a title.
+                if (over || failed > 3) return undefined;
                 return Promise.resolve().then(() => {
                     if (config.account !== session) fail('configuration_changed');
-                    return latePlays(plays, host, results);
+                    return latePlays(plays, host);
                 }).catch(error => {
-                    if (never.includes(error.message)) plays.forEach(play => { results[play.index] = 'rejected'; });
-                    else if (!failure || failure.step === 'lookup') failure = error;
                     if (error.message !== 'http_401' && !cancelled(error))
                         log(host, 'warn', 'Stremio late play failed', defined({ code: error.message }, { step: error.step }));
+                    if (never.includes(error.message)) return plays.map(() => 'rejected');
+                    // An add-on that does not answer says nothing about the account.
+                    if (error.step !== 'lookup') {
+                        ++failed;
+                        if (!signedOut()) failure = error;
+                    }
+                    return undefined;
+                }).then(answers => {
+                    if (!answers) return;
+                    plays.forEach((play, index) => { results[play.index] = answers[index]; });
+                    answered = true;
+                    failed = 0;
                 });
-            }).then(() => {
-                if (failure) throw failure;
-                return { results: results };
+            });
+            // It ends before its time does. A write still on its way after 12.5 seconds is known when its play comes again.
+            const late = host.delay(10000).then(() => host.delay(2500)).catch(() => told);
+            return Promise.race([told, late]).then(() => {
+                over = true;
+                if (config.account !== session) fail('configuration_changed');
+                if (failure && (!answered || signedOut())) throw failure;
+                return { results: args.plays.map((_, index) => results[index] || 'later') };
             });
         },
         // Stremio has no separate favourites: its library is the saved list, so favourite means in the library.
@@ -2007,7 +2032,7 @@ export function createSource(configuration, sourceHost) {
             if (season && (season.length !== 2 || season[0] !== args.seriesId || episodeNumber(season[1]) === undefined)) fail('invalid_item_id');
             const videos = episodesOf(value).filter(entry => !season || episodeNumber(entry.season) === Number(season[1]));
             const series = unpack(args.seriesId, 2)[1];
-            const loaded = config.account ? starting.then(() => libraryItems(host)).then(items => items.get(series), error => {
+            const loaded = config.account ? libraryItems(host).then(items => starting.then(() => items.get(series)), error => {
                 if (cancelled(error)) throw error;
                 return undefined;
             }) : Promise.resolve(undefined);

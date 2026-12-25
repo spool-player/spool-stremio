@@ -390,23 +390,67 @@ const cases = {
         const plays = [late(f, 1, 95), film(1), film(2), film(3)], count = id => f.library.find(entry => entry._id === id).state.timesWatched;
         let left = 2;
         intercept(f, '/datastorePut', next => left-- > 0 ? next() : Promise.reject('network_error'));
-        return rejects(f.source.pastPlays({ plays: plays }, f.host), 'network_error').then(() => { check(f.puts.length === 2); left = 9; })
-            .then(() => f.source.pastPlays({ plays: plays }, f.host)).then(reply => {
-                check(reply.results.length === 4 && ticked(f) === 'tt2001:1:1' && series(f).state.timesWatched === 1);
-                check(['tt1001', 'tt1002', 'tt1003'].every(id => count(id) === 1));
-            });
+        return f.source.pastPlays({ plays: plays }, f.host).then(reply => {
+            // Only what the server took counts as told.
+            const told = plays.filter((_, i) => reply.results[i] === 'applied').map(play => JSON.parse(play.itemId).pop());
+            check(reply.results.filter(result => result === 'later').length === 2 && told.sort().join() === f.puts.map(put => put._id).sort().join());
+            left = 9;
+        }).then(() => send(f, plays, ['applied', 'applied', 'applied', 'applied'])).then(() => {
+            check(f.puts.length === 4 && ticked(f) === 'tt2001:1:1' && series(f).state.timesWatched === 1);
+            check(['tt1001', 'tt1002', 'tt1003'].every(id => count(id) === 1));
+        });
     },
-    // One add-on that does not answer keeps the others from being told, not from being saved.
+    // One add-on that does not answer keeps only its own title waiting.
     lateLookup(f) {
         intercept(f, '/meta/series/', () => Promise.reject('network_error'));
-        return rejects(f.source.pastPlays({ plays: [late(f, 1, 90)].concat(films(f, 6)) }, f.host), 'network_error')
-            .then(() => check(f.puts.length === 6));
+        return send(f, [late(f, 1, 90)].concat(films(f, 6)), ['later'].concat(Array(6).fill('applied'))).then(() => check(f.puts.length === 6))
+            .then(() => send(f, [late(f, 1, 90)], ['later']));
+    },
+    // Nor do titles the server fails on, however many, stop the ones after them.
+    lateRefused(f) {
+        const plays = films(f, 16), bad = i => i < 3 || i > 7 && i % 2 === 0;
+        intercept(f, '/datastorePut', (next, opts) => {
+            const i = Number(JSON.parse(opts.body).changes[0]._id.slice(3));
+            if (bad(i)) return Promise.resolve({ status: 200, body: JSON.stringify({ error: { code: 9, message: 'no' } }) });
+            return i === 3 ? turns().then(next) : next();
+        });
+        return send(f, plays, plays.map((_, i) => bad(i) ? 'later' : 'applied'));
+    },
+    // An expired sign-in is the account's to hear about, whatever was written before it.
+    lateSignIn(f) {
+        let left = 2;
+        intercept(f, '/datastorePut', next => left-- > 0 ? next()
+            : Promise.resolve({ status: 200, body: JSON.stringify({ error: { code: 1, message: 'Session does not exist' } }) }));
+        const plays = films(f, 12);
+        return rejects(f.source.pastPlays({ plays: plays }, f.host), 'http_401');
+    },
+    // The call ends before Spool's 15 seconds do. What is still on its way then may arrive, and is known when it comes again.
+    lateSlow(f) {
+        const plays = films(f, 8), waits = [], held = [];
+        let puts = 0;
+        f.host.delay = ms => new Promise(resolve => { waits.push({ ms: ms, end: resolve }); });
+        intercept(f, '/datastorePut', next => ++puts <= 2 ? next() : new Promise(resolve => { held.push(() => resolve(next())); }));
+        const call = f.source.pastPlays({ plays: plays }, f.host);
+        return turns().then(() => { waits[0].end(); return turns(); }).then(() => { waits[1].end(); return call; }).then(reply => {
+            const total = waits.reduce((sum, wait) => sum + wait.ms, 0);
+            check(waits.every(wait => wait.ms <= 10000) && total >= 11000 && total <= 14000);
+            check(reply.results.join() === 'applied,applied,later,later,later,later,later,later');
+            held.splice(0).forEach(go => go());
+            return turns();
+        }).then(() => {
+            check(f.puts.length === 6);
+            puts = -99;
+            return send(f, plays, Array(8).fill('applied'));
+        }).then(() => check(f.puts.length === 8 && plays.every((_, i) => f.library.find(entry => entry._id === 'tt5' + i).state.timesWatched === 1)));
     },
     // With the account itself out of reach there is no use in asking for every title.
     lateAway(f) {
         const plays = films(f, 12), before = f.requests.length;
         f.failing = 'read';
-        return rejects(f.source.pastPlays({ plays: plays }, f.host), 'network_error').then(() => check(f.requests.length - before === 4));
+        return rejects(f.source.pastPlays({ plays: plays }, f.host), 'network_error').then(() => check(f.requests.length - before === 4))
+            // The account's add-on order is the account's answer too, not an add-on's.
+            .then(() => { f.failing = 'addons'; return f.start(); })
+            .then(() => rejects(f.source.pastPlays({ plays: [late(f, 1, 90)] }, f.host), 'network_error'));
     },
     lateAccount(f) {
         intercept(f, '/login', () => answer({ authKey: 'fixture', user: { _id: 'another' } }));
@@ -420,6 +464,27 @@ const cases = {
         return f.source.signIn({ email: 'fixture@example.invalid', password: 'fixture' }, f.host)
             .then(() => rejects(f.source.pastPlays({ plays: films(f, 12) }, f.host), 'configuration_changed'))
             .then(() => check(f.puts.length <= 4));
+    },
+    // Started offline: the ticks show with the first library the account sends, in the same view.
+    offlineStart(f) {
+        const orders = () => f.requests.filter(name => name === 'addonCollectionGet').length;
+        const views = () => Promise.all([f.source.episodes({ seriesId: show }, f.host), f.source.details({ itemId: ep(1) }, f.host)]);
+        series(f).state.watched = setWatched(null, ids(f), 'tt2001:1:1', true);
+        f.failing = 'addons';
+        return f.start().then(views).then(([page]) => {
+            // One more try with the library, none with what is still remembered of it.
+            check(page.items[0].played === undefined && orders() === 3);
+            return views();
+        }).then(() => {
+            check(orders() === 3);
+            f.failing = '';
+            f.now += 60000;
+            return views();
+        }).then(([page, details]) => {
+            check(page.items[0].played === true && page.items[1].played === false && details.item.played === true && orders() === 4);
+            f.now += 60000;
+            return views();
+        }).then(() => check(orders() === 4));
     },
     shift() {
         const ids = ['a', 'b', 'c', 'd'];

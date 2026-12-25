@@ -54,6 +54,8 @@ export function fixture() {
     f.host = {
         capabilities: { originGrants: true, httpMetadata: true, userState: true, reporting: true },
         emit: () => undefined,
+        // No time passes by itself.
+        delay: () => new Promise(() => undefined),
         log: (level, message, fields) => f.logs.push({ level: level, message: message, fields: copy(fields || {}) }),
         http: (url, request) => {
             f.requests.push(url.startsWith(api) ? url.slice(api.length) : 'meta');
