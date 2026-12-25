@@ -31,6 +31,12 @@ function hold(f, part, write, action) {
     const pending = write();
     return loading.then(action).then(() => { resume(); return pending; });
 }
+// Lets everything that waits for nothing else run on.
+function turns() {
+    let turn = Promise.resolve();
+    for (let i = 0; i < 200; ++i) turn = turn.then(() => undefined);
+    return turn;
+}
 const ids = f => sortedVideoIds(f.metas.tt2001.videos);
 // The episodes Stremio shows as watched, from the entry as Spool left it.
 function ticked(f) {
@@ -38,17 +44,18 @@ function ticked(f) {
     return ids(f).filter(id => getWatched(parsed, ids(f), id)).join();
 }
 const special = n => ({ id: 'tt2001:0:' + n, season: 0, episode: n, released: '2025-01-0' + n + 'T00:00:00Z' });
-// Adds an add-on on a host the account has not allowed yet, first or last in the account's order.
+const second = { url: 'https://second.example/manifest.json', manifest: { id: 'example.second', name: 'Second', version: '1.0.0',
+    resources: ['meta'], types: ['series'], idPrefixes: ['tt'], catalogs: [] } };
+// Puts an add-on on a host not allowed yet into the account, first or last in its order.
 function addSecond(f, first, meta) {
     intercept(f, '/addonCollectionGet', next => next().then(response => {
         const addons = JSON.parse(response.body).result.addons;
-        addons[first ? 'unshift' : 'push']({ transportUrl: 'https://second.example/manifest.json',
-            manifest: Object.assign({}, addons[0].manifest, { id: 'example.second' }) });
+        addons[first ? 'unshift' : 'push']({ transportUrl: second.url, manifest: second.manifest });
         return answer({ addons: addons });
     }));
     intercept(f, 'second.example/meta/', () => Promise.resolve({ status: 200, body: JSON.stringify({ meta: meta() }) }));
-    return f.source.refreshAccount({}, f.host);
 }
+const richer = f => Object.assign({}, f.metas.tt2001, { videos: [special(1)].concat(f.metas.tt2001.videos) });
 const allowSecond = f => f.source.approveOrigin({ origin: 'https://second.example', purpose: 'connection' }, f.host);
 const cases = {
     account(f) {
@@ -73,9 +80,7 @@ const cases = {
         return hold(f, '/datastoreGet', () => report(f, 'stop', 1, 100), () => {
             later = f.source.progress({ itemId: ep(1), positionTicks: '5000000000' }, f.host);
             // Give an unqueued progress write enough time to overtake the stop.
-            let turn = Promise.resolve();
-            for (let i = 0; i < 50; ++i) turn = turn.then(() => undefined);
-            return turn;
+            return turns();
         }).then(() => later).then(() => check(f.saved() === 500000));
     },
     // Another app adds the title while Spool looks up its details: that entry is updated, never replaced.
@@ -161,6 +166,18 @@ const cases = {
             }).then(() => check(f.puts.length === 2 && ticked(f) === '' && series(f).state.video_id === 'tt2001:2:1' && f.saved() === 1))
             .then(() => rejects(played(false), 'item_not_found'));
     },
+    // Unmarking a season takes its ticks and leaves every place alone.
+    unmarkedSeason(f) {
+        const unmark = () => f.source.played({ itemId: JSON.stringify([show, '1']), value: false }, f.host);
+        return rejects(unmark(), 'item_not_found').then(() => check(!f.puts.length)).then(() => mark(f, 2)).then(unmark)
+            .then(() => check(ticked(f) === '' && series(f).state.video_id === 'tt2001:1:1' && f.saved() === 600000));
+    },
+    // Released Spool only set a flag for the current episode. The first ticks of a series keep what it said.
+    flagged(f) {
+        series(f).state.flaggedWatched = 1;
+        return mark(f, 2).then(() => check(ticked(f) === 'tt2001:1:1,tt2001:1:2')).then(() => mark(f, 1, false))
+            .then(() => check(ticked(f) === 'tt2001:1:2'));
+    },
     // Marking the whole series says nothing about the episode in progress.
     wholeSeries(f) {
         return f.source.played({ itemId: show, value: true }, f.host).then(() => {
@@ -187,10 +204,52 @@ const cases = {
     },
     // Ticks count positions in the list of the account's first add-on for the title, which may still wait for permission.
     waiting(f) {
-        const richer = Object.assign({}, f.metas.tt2001, { videos: [special(1)].concat(f.metas.tt2001.videos) });
-        return addSecond(f, true, () => richer).then(() => rejects(mark(f, 1), 'invalid_request')).then(() => check(!f.puts.length))
+        addSecond(f, true, () => richer(f));
+        return f.source.refreshAccount({}, f.host).then(() => rejects(mark(f, 1), 'invalid_request')).then(() => check(!f.puts.length))
             .then(() => allowSecond(f)).then(() => mark(f, 1))
             .then(() => check(series(f).state.watched.startsWith('tt2001:1:1:2:')));
+    },
+    // Which add-on is first, the account must have said since the start. A mark asks once more, and fails so that it may be tried again.
+    unconfirmed(f) {
+        const raw = series(f).state.watched = setWatched(null, ['tt2001:0:1', 'tt2001:1:1'], 'tt2001:1:1', true);
+        const first = () => f.source.episodes({ seriesId: show }, f.host).then(page => page.items.find(row => row.id === ep(1)).played);
+        addSecond(f, true, () => richer(f));
+        f.failing = 'addons';
+        return f.start({ pendingAddons: [second] }).then(() => allowSecond(f)).then(first).then(played => check(played === undefined))
+            .then(() => rejects(mark(f, 2), 'network_error')).then(() => check(!f.puts.length && series(f).state.watched === raw)).then(() => {
+                f.failing = '';
+                return mark(f, 2);
+            }).then(() => check(series(f).state.watched.startsWith('tt2001:1:2:3:'))).then(first).then(played => check(played === true));
+    },
+    // A new first add-on arrives while a mark reads the entry: the list it holds is no longer the one that counts.
+    reordered(f) {
+        addSecond(f, true, () => richer(f));
+        return rejects(hold(f, '/datastoreGet', () => mark(f, 1), () => f.source.refreshAccount({}, f.host)), 'configuration_changed')
+            .then(() => check(!f.puts.length));
+    },
+    // What the first refresh has not answered yet is waited for, not shown as unknown.
+    early(f) {
+        series(f).state.watched = setWatched(null, ids(f), 'tt2001:1:1', true);
+        return hold(f, '/addonCollectionGet', () => {
+            f.start();
+            return Promise.all([f.source.episodes({ seriesId: show }, f.host), f.source.details({ itemId: ep(1) }, f.host)]);
+        }, turns).then(([page, reply]) => check(page.items[0].played === true && reply.item.played === true));
+    },
+    // Signing in reads the account's order, so ticks show without another refresh.
+    signedIn(f) {
+        series(f).state.watched = setWatched(null, ids(f), 'tt2001:1:1', true);
+        intercept(f, '/login', () => answer({ authKey: 'fixture', user: { _id: 'example-user' } }));
+        return f.start({ account: null, addons: [] }).then(() => f.source.signIn({ email: 'fixture@example.invalid', password: 'fixture' }, f.host))
+            .then(() => f.source.finishSignIn()).then(() => { f.failing = 'addons'; return f.source.episodes({ seriesId: show }, f.host); })
+            .then(page => check(page.items[0].played === true));
+    },
+    // Qt 6.12 crashes on a WeakSet or WeakMap once garbage was collected, which takes an evening's worth of lists.
+    longSession(f) {
+        const videos = f.metas.tt2001.videos = Array.from({ length: 60 }, (_, i) =>
+            ({ id: 'tt2001:1:' + (i + 1), season: 1, episode: i + 1, overview: 'Text '.repeat(20) }));
+        return videos.concat(videos).reduce((chain, video, i) => chain.then(() => mark(f, i % 60 + 1))
+            .then(() => f.source.episodes({ seriesId: show, limit: 60 }, f.host)), Promise.resolve())
+            .then(page => check(page.items.every(row => row.played === true)));
     },
     shift() {
         const ids = ['a', 'b', 'c', 'd'];
@@ -202,7 +261,8 @@ const cases = {
         let reads = 0;
         intercept(f, '/meta/', () => answer(null));
         series(f).state.watched = setWatched(null, ['tt2001:1:1'], 'tt2001:1:1', true);
-        return addSecond(f, false, () => { ++reads; return f.metas.tt2001; }).then(() => allowSecond(f))
+        addSecond(f, false, () => { ++reads; return f.metas.tt2001; });
+        return f.source.refreshAccount({}, f.host).then(() => allowSecond(f))
             .then(() => f.source.episodes({ seriesId: show }, f.host)).then(page => {
                 check(page.items.length && page.items[0].played === undefined);
                 return rejects(mark(f, 1), 'invalid_request');
@@ -291,8 +351,10 @@ const cases = {
         }).then(() => check(f.saved() === 31000));
     },
     badRecord(f) {
-        series(f).state.watched = 'broken';
-        return rejects(report(f, 'start', 1, 50), 'invalid_request').then(() => check(!f.puts.length));
+        return ['broken', false, 0].reduce((chain, value) => chain.then(() => {
+            series(f).state.watched = value;
+            return rejects(report(f, 'stop', 2, 354), 'invalid_request');
+        }), Promise.resolve()).then(() => check(!f.puts.length));
     },
     missingClock(f) {
         intercept(f, '/datastoreGet', next => next().then(reply => { delete reply.headers; return reply; }));

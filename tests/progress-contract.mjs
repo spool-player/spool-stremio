@@ -65,7 +65,8 @@ export function fixture() {
             if (!url.startsWith(api)) return Promise.resolve(reply({}, 404));
             const method = url.slice(api.length), body = JSON.parse(request.body);
             if (method === 'addonCollectionGet')
-                return Promise.resolve(reply({ result: { addons: [{ transportUrl: addon + '/manifest.json', manifest: manifest }] } }));
+                return f.failing === 'addons' ? Promise.reject('network_error')
+                    : Promise.resolve(reply({ result: { addons: [{ transportUrl: addon + '/manifest.json', manifest: manifest }] } }));
             if (method === 'datastoreGet') {
                 if (f.failing === 'read') return Promise.reject('network_error');
                 const result = body.all ? f.library : f.library.filter(entry => body.ids.includes(entry._id));
@@ -81,9 +82,13 @@ export function fixture() {
             return Promise.resolve(reply({ error: { code: 404, message: 'unknown method' } }));
         }
     };
-    f.source = createSource({ account: { authKey: authKey, user: 'example-user', email: 'viewer@example.org' }, server: '',
-        pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [], approvedOrigins: [addon],
-        addons: [{ url: addon + '/manifest.json', manifest: manifest }] }, f.host);
+    // Starts the source as Spool does with what it stored, and waits for it to settle.
+    f.start = stored => {
+        f.source = createSource(Object.assign({ account: { authKey: authKey, user: 'example-user', email: 'viewer@example.org' }, server: '',
+            pendingAddons: [], mediaOrigins: [], artworkOrigins: [], skipped: [], approvedOrigins: [addon],
+            addons: [{ url: addon + '/manifest.json', manifest: manifest }] }, stored), f.host);
+        return flush();
+    };
     // A skipped report answers at once, a write with a promise; either way the test waits for it.
     f.report = (event, position, paused, itemId, extra) => Promise.resolve(f.source.report(Object.assign({ event: event,
         itemId: itemId || film, positionTicks: seconds(position) }, paused === undefined ? {} : { paused: paused }, extra || {}), f.host));
@@ -95,7 +100,7 @@ export function fixture() {
     };
     f.saved = () => f.puts.length ? f.puts[f.puts.length - 1].state.timeOffset : undefined;
     f.warnings = () => f.logs.filter(entry => entry.message === 'Stremio progress write failed').map(entry => entry.fields);
-    return flush().then(() => f);
+    return f.start().then(() => f);
 }
 
 // Runs a scenario with Date.now on the fixture's clock.
@@ -277,6 +282,20 @@ function reasonAndRuntimeTicks() {
     }));
 }
 
+// Before details are loaded, a row reads its numbers from the episode's ID. Kitsu's hold the series' number and no season.
+function numbersFromIds() {
+    return scenario(f => {
+        const row = (id, video) => Object.assign({}, f.library[1], { _id: id, state: Object.assign({}, blank, { video_id: video, timeOffset: 600000 }) });
+        f.library = [row('kitsu:7442', 'kitsu:7442:5'), row('tt2001', 'tt2001:3:4')];
+        return f.source.resume({ limit: 10 }, f.host).then(page => {
+            const numbers = page.items.map(entry => [entry.seriesId, entry.season, entry.episode, entry.title, entry.seasonId]);
+            const kitsu = JSON.stringify(['series', 'kitsu:7442']);
+            equal(numbers.sort(), [[kitsu, 1, 5, 'Episode 5', JSON.stringify([kitsu, '1'])], [show, 3, 4, 'Episode 4', JSON.stringify([show, '3'])]],
+                'cold Continue Watching rows name the season the details name');
+        });
+    });
+}
+
 // Older host omitting all new optional report fields produces the exact same wire bodies byte for byte.
 function olderHostCompatibility() {
     const fixed = '2027-01-15T08:00:00.000Z';
@@ -340,6 +359,6 @@ function datePlayedAndOrder() {
 
 export function runProgressContract() {
     return [pauseSavesAtOnce, savedPauseNotRewritten, seekWhilePaused, playingAgain, failedPauseRetries, startAndStop, warningSteps,
-        conservativeWrites, finishedEpisodeAdvances, reasonAndRuntimeTicks, olderHostCompatibility, datePlayedAndOrder]
+        conservativeWrites, finishedEpisodeAdvances, reasonAndRuntimeTicks, numbersFromIds, olderHostCompatibility, datePlayedAndOrder]
         .reduce((chain, run) => chain.then(() => run()), Promise.resolve());
 }

@@ -593,6 +593,9 @@ function time(value) {
     return Number.isFinite(parsed) ? parsed : 0;
 }
 function isoDate(value) { return time(value) ? value : undefined; }
+// On an episode list from the first add-on for its title: the add-ons it was chosen from. No WeakSet or WeakMap holds
+// this, because Qt 6.12's garbage collector leaves dead entries in both and the next lookup crashes.
+const ticksOrder = Symbol('ticksOrder');
 // Stremio's apps drop a whole title over one date that is not full RFC 3339, such as a bare day from an add-on.
 function fullDate(value) {
     if (!value) return value;
@@ -661,7 +664,7 @@ export function createSource(configuration, sourceHost) {
         artworkOrigins: saved ? originList(stored.artworkOrigins, artworkOriginLimit) : [],
         skipped: saved ? skippedList(stored.skipped) : [] };
     const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map(), catalogues = new Map();
-    const writes = new Map(), reports = new Map(), primary = new WeakSet();
+    const writes = new Map(), reports = new Map();
     let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false, accountOrder = [];
     let library = { account: null, items: undefined, fetched: 0, pending: undefined };
     function current(snapshot) {
@@ -897,7 +900,8 @@ export function createSource(configuration, sourceHost) {
                     if (response.meta === undefined || response.meta === null) return next(index + 1, failure);
                     if (item(response.meta, parts[0]) && response.meta.id === parts[1]) {
                         // Ticks count positions in the list of the first add-on for a title. One still waiting may be it.
-                        if (!index && !snapshot.pendingAddons.some(addon => supports(addon, 'meta', parts[0], parts[1]))) primary.add(response.meta);
+                        if (!index && !snapshot.pendingAddons.some(addon => supports(addon, 'meta', parts[0], parts[1])))
+                            response.meta[ticksOrder] = snapshot.addons;
                         return response.meta;
                     }
                     return next(index + 1, failure || 'invalid_metadata');
@@ -1316,6 +1320,8 @@ export function createSource(configuration, sourceHost) {
             const parentId = key(['series', record._id]);
             const video = parent && episodesOf(parent).find(entry => entry.id === state.video_id);
             const numbers = /:(\d{1,6}):(\d{1,6})$/.exec(state.video_id);
+            // Kitsu's IDs are the series' own and a number, and its add-on calls every season 1.
+            if (numbers && state.video_id === record._id + ':' + numbers[2]) numbers[1] = '1';
             const season = numbers ? episodeNumber(numbers[1]) : undefined, episode = numbers ? episodeNumber(numbers[2]) : undefined;
             const entry = video ? episodeItem(video, parent, parentId) : defined({ id: key(['series', state.video_id, record._id]),
                 title: episode === undefined ? 'Episode' : 'Episode ' + episode, type: 'Episode', seriesId: parentId,
@@ -1349,10 +1355,11 @@ export function createSource(configuration, sourceHost) {
             return localPage(rows, args, row => libraryEntry(row.record));
         });
     }
+    // Known only for the list of the add-on that is first in the order the account gave since the start, and still is.
     // Stremio keeps the first of two entries with one id, and rejects a list with an entry that has none.
     function tickIds(parent) {
-        if (!parent || !primary.has(parent) || !Array.isArray(parent.videos) || parent.videos.length > maxEpisodes
-            || !parent.videos.every(entry => object(entry) && identifier(entry.id))) return [];
+        if (!parent || !accountOrder.length || parent[ticksOrder] !== config.addons || !Array.isArray(parent.videos)
+            || parent.videos.length > maxEpisodes || !parent.videos.every(entry => object(entry) && identifier(entry.id))) return [];
         return sortedVideoIds(episodesOf(parent));
     }
     function applyEpisodeState(result, record, videoId, watchedState, videoIds) {
@@ -1366,7 +1373,7 @@ export function createSource(configuration, sourceHost) {
         let target;
         try { target = libraryTarget(itemId); } catch (_) { return Promise.resolve(value); }
         if (!config.account || !value) return Promise.resolve(value);
-        return (snapshot ? Promise.resolve(snapshot) : libraryItems(host)).then(items => {
+        return (target.video ? starting : Promise.resolve()).then(() => snapshot || libraryItems(host)).then(items => {
             const record = items.get(target.id);
             if (!record || record.type !== target.type) return value;
             const state = record.state, result = Object.assign({}, value);
@@ -1431,10 +1438,11 @@ export function createSource(configuration, sourceHost) {
         const next = previous.catch(() => {}).then(() => {
             active();
             if (!marks || !target.video && target.season === undefined) return undefined;
-            return meta({ itemId: key([target.type, target.id]) }, host, true).then(value => { parent = value; }, error => {
-                if (['metadata_unavailable', 'invalid_metadata'].includes(error.message)) fail('invalid_request');
-                throw error;
-            }).catch(step('lookup'));
+            return starting.then(() => accountOrder.length || refresh(network(host)))
+                .then(() => meta({ itemId: key([target.type, target.id]) }, host, true)).then(value => { parent = value; }, error => {
+                    if (['metadata_unavailable', 'invalid_metadata'].includes(error.message)) fail('invalid_request');
+                    throw error;
+                }).catch(step('lookup'));
         }).then(read).then(found => {
             if (found || !create) return found;
             return freshRecord(target, host).catch(step('lookup')).then(value => { fresh = value; return read(); });
@@ -1444,7 +1452,7 @@ export function createSource(configuration, sourceHost) {
             // The entry's own change date decides: lastWatched can be a release date ahead of it. HTTP Date has whole seconds.
             if (!record || found && deviceAt !== undefined
                 && time(found._mtime) > clock.now - Math.max(0, Math.floor((Date.now() - deviceAt) / 1000)) * 1000) return undefined;
-            if (record.state.watched && !decodeWatched(record.state.watched)) fail('invalid_request');
+            if (![undefined, null, ''].includes(record.state.watched) && !decodeWatched(record.state.watched)) fail('invalid_request');
             const updated = JSON.parse(JSON.stringify(record)), now = new Date(clock.now).toISOString();
             if (!found) updated._ctime = now;
             updated.state = Object.assign(blankState(), updated.state);
@@ -1512,9 +1520,13 @@ export function createSource(configuration, sourceHost) {
     }
     // The episodes a mark covers, one or a season's, and the ticks as stored. Refused where either is unsure.
     function episodeState(parent, state, target) {
+        // The add-ons changed since the list was fetched. Trying again gets the right one.
+        if (parent[ticksOrder] && parent[ticksOrder] !== config.addons) fail('configuration_changed');
         const ids = tickIds(parent), videos = new Map(episodesOf(parent).map(entry => [entry.id, entry]));
         const marked = ids.filter(id => target.video ? id === target.video : episodeNumber(videos.get(id).season) === target.season);
-        const parsed = parseWatched(state.watched, ids);
+        // Before a series has ticks, a flag says whether its current episode was watched.
+        const first = !state.watched && milliseconds(state.flaggedWatched) ? setWatched(null, ids, state.video_id, true) : null;
+        const parsed = parseWatched(first || state.watched, ids);
         if (!marked.length || parsed.status === 'unreadable' || parsed.incomplete) fail('invalid_request');
         return { ids: ids, videos: videos, marked: marked, parsed: parsed };
     }
@@ -1547,7 +1559,8 @@ export function createSource(configuration, sourceHost) {
         if (record.temp && !milliseconds(state.timesWatched)) record.removed = true;
         if (record.removed) record.temp = true;
     }
-    if (config.account) Promise.resolve().then(() => refresh(sourceHost)).catch(error => {
+    // Ticks need the account's add-on order, so whatever shows or writes them waits until this has ended.
+    const starting = !config.account ? Promise.resolve() : Promise.resolve().then(() => refresh(sourceHost)).catch(error => {
         if (error.message !== 'configuration_changed') log(sourceHost, 'warn', 'Stremio add-on refresh failed', { code: error.message });
     });
     return {
@@ -1681,6 +1694,7 @@ export function createSource(configuration, sourceHost) {
             config = { account: attempt.session, addons: attempt.addons, pendingAddons: [], server: config.server,
                 approvedOrigins: unique(attempt.addons.map(addonOrigin).concat(attempt.companions, serverOrigin ? [serverOrigin] : [])),
                 mediaOrigins: config.mediaOrigins, artworkOrigins: config.artworkOrigins, skipped: attempt.skipped };
+            accountOrder = attempt.addons.map(addon => addon.url);
             blocked = [];
             reset();
             announce();
@@ -1839,7 +1853,9 @@ export function createSource(configuration, sourceHost) {
             return writeLibrary(args.itemId, host, args.value, (record, state, target, now, exists, parent) => {
                 const episode = parent && episodeState(parent, state, target);
                 if (episode) {
-                    const { ids, videos, marked, parsed } = episode, current = marked.includes(state.video_id);
+                    // The place moves with a mark, or when its own episode is unmarked. Unmarking a season only takes ticks.
+                    const { ids, videos, marked, parsed } = episode;
+                    const current = marked.includes(state.video_id) && (args.value || !!target.video);
                     if (!args.value && !current && !marked.some(id => getWatched(parsed, ids, id))) fail('item_not_found');
                     state.watched = setWatched(state.watched, ids, marked, args.value, parsed);
                     if (!state.watched) fail('invalid_request');
@@ -1905,12 +1921,12 @@ export function createSource(configuration, sourceHost) {
             if (season && (season.length !== 2 || season[0] !== args.seriesId || episodeNumber(season[1]) === undefined)) fail('invalid_item_id');
             const videos = episodesOf(value).filter(entry => !season || episodeNumber(entry.season) === Number(season[1]));
             const series = unpack(args.seriesId, 2)[1];
-            const loaded = config.account ? libraryItems(host).then(items => items.get(series), error => {
+            const loaded = config.account ? starting.then(() => libraryItems(host)).then(items => items.get(series), error => {
                 if (cancelled(error)) throw error;
                 return undefined;
             }) : Promise.resolve(undefined);
-            const ids = tickIds(value);
             return loaded.then(record => {
+                const ids = tickIds(value);
                 const watchedState = record && ids.length ? parseWatched(record.state.watched, ids) : null;
                 return localPage(videos, args, entry => applyEpisodeState(episodeItem(entry, value, args.seriesId), record, entry.id, watchedState, ids));
             });

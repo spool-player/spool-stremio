@@ -92,13 +92,15 @@ function zlibInflate(bytes) {
     pos -= bits >> 3;
     return pos === end && adler32(out) === (((bytes[end] << 24) | (bytes[end + 1] << 16) | (bytes[end + 2] << 8) | bytes[end + 3]) >>> 0) ? new Uint8Array(out) : null;
 }
-const num = v => (typeof v === 'string' && /^\d+$/.test(v) && (v = Number(v)), Number.isSafeInteger(v) && v >= 0 ? v : -Infinity);
+const num = v => Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
 const relMs = v => { const ms = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isFinite(ms) ? ms : -Infinity; };
 export const maxEpisodes = 10000;
-// Entries alike in all three keep the order of the list, as in Stremio. Qt's sort alone does not keep it.
-export const sortedVideoIds = videos => (Array.isArray(videos) && videos.length <= maxEpisodes ? videos.map((v, at) => ({ v, at })) : [])
-    .sort((a, b) => (num(a.v.season) - num(b.v.season)) || (num(a.v.episode) - num(b.v.episode))
-        || (relMs(a.v.released) - relMs(b.v.released)) || a.at - b.at).map(row => row.v.id);
+// Stremio's order: by season, episode and date, where an entry has both numbers or neither, and those with neither come
+// first. Entries alike in all three keep the order of the list, which Qt's sort alone does not do.
+export const sortedVideoIds = videos => (Array.isArray(videos) && videos.length <= maxEpisodes ? videos : []).map((v, at) => {
+    const known = num(v.season) && num(v.episode);
+    return { id: v.id, season: known ? v.season : -1, episode: known ? v.episode : -1, date: relMs(v.released), at: at };
+}).sort((a, b) => a.season - b.season || a.episode - b.episode || a.date - b.date || a.at - b.at).map(row => row.id);
 const unknown = { status: 'unreadable' };
 function lastSet(bytes) {
     for (let i = bytes.length - 1; i >= 0; --i)

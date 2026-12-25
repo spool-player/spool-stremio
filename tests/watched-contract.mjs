@@ -147,6 +147,10 @@ function shiftingAndDamage() {
     const alike = Array.from({ length: 40 }, (_, i) => ({ id: 'v' + i, season: i % 3 ? 1 : 2, episode: 1 }));
     equal(sortedVideoIds(alike), alike.filter(v => v.season === 1).concat(alike.filter(v => v.season === 2)).map(v => v.id),
         'entries alike in season, episode and date keep the order of the list');
+    // To Stremio an entry has both numbers or neither, and text is not a number. Those without come first, by date.
+    const half = [{ id: 'a', season: 1, episode: 1 }, { id: 'b', season: 1, episode: 2 }, { id: 'x', season: 2, released: '2025-01-02T00:00:00Z' },
+        { id: 'c', season: 2, episode: 1 }, { id: 'y', season: '1', episode: '1', released: '2025-01-01T00:00:00Z' }, { id: 'z', episode: 9 }];
+    equal(sortedVideoIds(half), ['z', 'y', 'x', 'a', 'b', 'c'], 'half known numbers count as none');
 }
 
 // End-to-end provider contract: S2 reading/writing bitfield, preserving current progress, never overwriting damaged bitfield, and S7 lastWatched.
