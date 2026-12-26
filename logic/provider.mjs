@@ -829,7 +829,6 @@ export function createSource(configuration, sourceHost) {
         return key([row.addon.manifest.id + (twins ? '#' + twins : ''), row.catalog.type, row.catalog.id]);
     }
     function catalogPage(args, host, search, reuse) {
-        const snapshot = config;
         const all = catalogs(search);
         let selected = args.parentId ? all.filter(row => catalogId(row) === args.parentId) : all;
         if (args.parentId && !selected.length) fail('catalog_unavailable');
@@ -838,6 +837,37 @@ export function createSource(configuration, sourceHost) {
         if (search && Array.isArray(args.excludeItemTypes))
             selected = selected.filter(row => !args.excludeItemTypes.includes(seriesType(row.catalog.type)));
         const limit = Math.max(1, bounded(args.limit, search ? 301 : 100, 50));
+        if (search && selected.length > 1 && (args.includeItemTypes || args.excludeItemTypes
+            || selected.some(row => row.catalog.type !== selected[0].catalog.type))) {
+            // Give every matching catalogue a turn before a popular one fills the answer.
+            const items = [], seen = new Set();
+            const streams = selected.map(row => ({ row: row, cursor: null }));
+            function read(active, remaining) {
+                return pool(active, 3, stream => readCatalog(Object.assign({}, args, { cursor: stream.cursor }),
+                    host, true, false, [stream.row], limit - items.length).then(page => {
+                    stream.items = page.items;
+                    stream.cursor = page.cursor;
+                })).then(() => {
+                    for (let i = 0; items.length < limit && active.some(s => i < s.items.length); ++i) {
+                        for (const stream of active) {
+                            const value = stream.items[i];
+                            if (!value || seen.has(value.id)) continue;
+                            seen.add(value.id);
+                            items.push(value);
+                            if (items.length === limit) break;
+                        }
+                    }
+                    const next = active.filter(stream => stream.cursor);
+                    if (items.length < limit && next.length && remaining > 1) return read(next, remaining - 1);
+                    return { items: items, exhausted: true, cursor: null };
+                });
+            }
+            return read(streams, 256);
+        }
+        return readCatalog(args, host, search, reuse, selected, limit);
+    }
+    function readCatalog(args, host, search, reuse, selected, limit) {
+        const snapshot = config;
         // A skip catalogue's cursor names the add-on's page (its skip) and how far into it the host has read.
         let index = 0, offset = 0, previous, within = 0;
         if (args.cursor !== undefined && args.cursor !== null) {

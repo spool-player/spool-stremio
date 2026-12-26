@@ -164,6 +164,23 @@ function searchItemTypesContract() {
         return source.search({ query: 'pilot', limit: 301, includeItemTypes: ['Movie'] }, f.host);
     }).then(movies => {
         equal(movies.items.map(entry => entry.title), ['Pilot Film'], 'including movies skips shows');
+        const kinds = ['movie', 'album', 'series', 'collection'];
+        addon.manifest.types = kinds;
+        addon.manifest.catalogs = kinds.map(type => ({ type: type, id: type, extra: [{ name: 'search' }] }));
+        for (const type of kinds)
+            f.files['/stremio-classics/catalog/' + type + '/' + type + '/search=Love.json'] = {
+                metas: Array.from({ length: type === 'movie' ? 90 : 1 }, (_, i) =>
+                    ({ id: type + i, type: type, name: 'Love ' + type + i }))
+            };
+        const busy = createSource({ addons: [addon], approvedOrigins: [pages] }, f.host);
+        return busy.search({ query: 'Love', limit: 81, excludeItemTypes: ['Episode'] }, f.host).then(page => {
+            equal(page.items.length, 81, 'full answer includes the overflow check');
+            equal(page.items.slice(0, 4).map(row => row.title),
+                ['Love movie0', 'Love album0', 'Love series0', 'Love collection0'], '90 films cannot hide another catalogue');
+            return busy.search({ query: 'Love', limit: 301, includeItemTypes: ['Movie'] }, f.host);
+        });
+    }).then(page => {
+        equal(page.items.length, 90, 'the film grid recovers every film');
     });
 }
 
