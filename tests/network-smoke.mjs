@@ -132,6 +132,27 @@ if (process.argv.includes('--serve')) {
         assert(called);
         global.gc();
         assert(!weak.deref(), 'abandoned search still retains its operation host');
+
+        // Next shares the stream lookup, but the subtitle and preflight belong to this operation.
+        const series = { ...manifest, types: ['series'], resources: ['stream', 'subtitles'], catalogs: [] };
+        const next = createSource({ addons: [{ url: origin + '/manifest.json', manifest: series }], approvedOrigins: [origin],
+            releases: { user: null, items: [{ series: 'show', addon: series.id, group: 'hd' }] } },
+            { ...host, http: async () => ({ status: 200, body: JSON.stringify({ streams: [
+                { url: origin + '/original.mp4', behaviorHints: { bingeGroup: 'hd' } }] }) }) });
+        const pending = [];
+        function abandonNext() {
+            const operation = { ...host, http(url, options) {
+                pending.push(options?.method === 'HEAD' ? 'preflight' : 'subtitles');
+                return new Promise(() => {});
+            } };
+            next.resolve({ itemId: JSON.stringify(['series', 'show:1:2', 'show']), autoAdvance: true }, operation);
+            return new WeakRef(operation);
+        }
+        const abandoned = abandonNext();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(pending, ['subtitles', 'preflight']);
+        global.gc();
+        assert(!abandoned.deref(), 'the shared queue retained a cancelled Next operation');
     }
     assert.equal((await source.resolve({ itemId }, host)).pick.kind, 'stream');
     const streams = (await source.streams({ itemId }, host)).items;
