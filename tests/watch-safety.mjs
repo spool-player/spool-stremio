@@ -76,6 +76,13 @@ const agoOf = (f, value) => (f.now - Date.parse(value)) / minute;
 const richer = f => Object.assign({}, f.metas.tt2001, { videos: [special(1)].concat(f.metas.tt2001.videos) });
 const allowSecond = f => f.source.approveOrigin({ origin: 'https://second.example', purpose: 'connection' }, f.host);
 const cases = {
+    malformedLibrary(f) {
+        let reads = 0;
+        intercept(f, '/datastoreGet', next => ++reads === 1 ? answer(null) : next());
+        const resume = () => f.source.resume({}, f.host);
+        return rejects(resume(), 'invalid_response').then(resume)
+            .then(page => check(reads === 2 && page.items.length > 0));
+    },
     account(f) {
         intercept(f, '/login', () => answer({ authKey: 'fixture', user: { _id: 'another' } }));
         return rejects(hold(f, '/meta/', () => mark(f, 1), () => f.source.signIn({ email: 'fixture@example.invalid', password: 'fixture' }, f.host)

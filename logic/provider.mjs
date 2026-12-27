@@ -736,7 +736,7 @@ export function createSource(configuration, sourceHost) {
             entry.loaded = Date.now();
             entry.pending = undefined;
             return value;
-        }, error => {
+        }).catch(error => {
             entry.pending = undefined;
             if (entry.value === undefined && cache.get(id) === entry) cache.delete(id);
             throw error;
@@ -1319,7 +1319,7 @@ export function createSource(configuration, sourceHost) {
                 // The account answers again.
                 if (orderFailed) starting = start();
                 return items;
-            }, error => {
+            }).catch(error => {
                 state.pending = undefined;
                 throw error;
             });
