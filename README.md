@@ -108,14 +108,23 @@ IDs stay opaque, and series metadata supplies seasons and episode IDs. Required-
 that cannot be called without configuration are not advertised. A stream-only add-on supplies nothing to browse;
 add a catalogue add-on.
 
-Playing opens the provider-owned stream picker. Unsupported external-player/browser/YouTube
+Opening an episode by hand shows the stream picker with the last matching release first.
+On Next or automatic advance, Spool can reuse the same add-on's exact `behaviorHints.bingeGroup`
+for that series. The account keeps up to 100 series. Choosing an ungrouped stream clears that
+series' preference. A missing or ambiguous match or failed preflight returns to the picker.
+New media hosts still need consent. For torrents, automatic playback uses the add-on's
+recommended video or a sole video from the server's file list.
+
+Unsupported external-player/browser/YouTube
 streams and torrents without a server remain visible with an actionable explanation. HTTP
 streams play directly with the add-on's `behaviorHints.proxyHeaders.request`. Torrent selection
 creates the torrent through your server, reads its actual file list and asks which video to
 play (the add-on's `fileIdx` recommendation is marked). Retry is available when metadata has
 not yet arrived. Only an enumerated file index is accepted, never arbitrary paths or indices.
-The picker keeps add-on and stream order. Playback includes inline and add-on subtitle files on
-the selected media origin, as Spool fetches them with that stream's request headers.
+The remaining choices keep add-on and stream order. Playback includes inline and add-on subtitle
+files on the selected media origin, as Spool fetches them with that stream's request headers.
+On Next and automatic advance, subtitle requests run alongside stream lookup. Spool waits up
+to three seconds from the start of lookup and lists the available tracks in the usual order.
 
 ## External streaming server
 
