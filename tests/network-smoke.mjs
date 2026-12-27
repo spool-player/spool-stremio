@@ -119,6 +119,20 @@ if (process.argv.includes('--serve')) {
     const itemId = page.items[0].id;
     assert.equal((await source.details({ itemId }, host)).item.title, meta.name);
     assert.equal((await source.search({ query: 'legal', limit: 10 }, host)).items[0].id, itemId);
+    // With node --expose-gc, model a cancelled bridge request that never settles.
+    if (global.gc) {
+        let called = false;
+        function abandon() {
+            const operation = { ...host, http() { called = true; return new Promise(() => {}); } };
+            source.search({ query: 'abandoned', limit: 10 }, operation);
+            return new WeakRef(operation);
+        }
+        const weak = abandon();
+        await new Promise(resolve => setImmediate(resolve));
+        assert(called);
+        global.gc();
+        assert(!weak.deref(), 'abandoned search still retains its operation host');
+    }
     assert.equal((await source.resolve({ itemId }, host)).pick.kind, 'stream');
     const streams = (await source.streams({ itemId }, host)).items;
     const direct = await source.resolve({ itemId, stream: streams[0].id }, host);

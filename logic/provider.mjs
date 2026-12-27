@@ -319,30 +319,25 @@ function consentable(destination) {
 }
 // Spool runs four HTTP requests at once per host object (the source host, or one operation's) and refuses a
 // fifth with request_denied. Home asks for every row at once, so requests past four wait for a free slot.
-// A host is kept only while it has requests (a WeakMap crashes Qt 6.12's engine here).
-const httpSlots = 4;
-const httpQueues = new Map();
-function slot(host, run) {
-    let queue = httpQueues.get(host);
-    if (!queue) {
-        queue = { active: 0, waiting: [] };
-        httpQueues.set(host, queue);
-    }
-    return new Promise((resolve, reject) => {
+// Only shared reads and writes need a queue. Each operation already bounds its own fan-out.
+// Never hold an operation host here: a cancelled request may never settle.
+function limited(host) {
+    const queue = { active: 0, waiting: [] };
+    const http = (url, options) => new Promise((resolve, reject) => {
         function start() {
             queue.active += 1;
-            Promise.resolve().then(run).then(resolve, reject).then(() => {
+            Promise.resolve().then(() => host.http(url, options)).then(resolve, reject).then(() => {
                 queue.active -= 1;
                 if (queue.waiting.length) queue.waiting.shift()();
-                else if (!queue.active) httpQueues.delete(host);
             });
         }
-        if (queue.active < httpSlots) start();
+        if (queue.active < 4) start();
         else queue.waiting.push(start);
     });
+    return Object.create(host, { http: { value: http } });
 }
 function request(host, url, options) {
-    return slot(host, () => host.http(url, options)).then(response => {
+    return Promise.resolve().then(() => host.http(url, options)).then(response => {
         if (!object(response) || !Number.isInteger(response.status) || response.status < 100 || response.status > 599)
             fail('invalid_response');
         return response;
@@ -635,6 +630,7 @@ function libraryTarget(itemId, seasons) {
 }
 
 export function createSource(configuration, sourceHost) {
+    if (sourceHost.http) sourceHost = limited(sourceHost);
     const given = object(configuration) ? configuration : {};
     // A reconnect draft carries the saved account privately; it signs in again rather than reusing it.
     const draft = object(given.setupContext);
