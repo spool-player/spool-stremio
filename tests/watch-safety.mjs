@@ -76,6 +76,15 @@ const agoOf = (f, value) => (f.now - Date.parse(value)) / minute;
 const richer = f => Object.assign({}, f.metas.tt2001, { videos: [special(1)].concat(f.metas.tt2001.videos) });
 const allowSecond = f => f.source.approveOrigin({ origin: 'https://second.example', purpose: 'connection' }, f.host);
 const cases = {
+    slowBody(f) {
+        elsewhere(f, 'tt1001', 1.05, null, { timeOffset: 5000 });
+        intercept(f, '/datastoreGet', next => next().then(response => {
+            response.receivedAt = f.now;
+            f.now += 4500;
+            return response;
+        }));
+        return send(f, [late(f, 0, 1, 300)], ['applied']).then(() => check(f.saved() === 300000));
+    },
     malformedLibrary(f) {
         let reads = 0;
         intercept(f, '/datastoreGet', next => ++reads === 1 ? answer(null) : next());

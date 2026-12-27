@@ -458,7 +458,10 @@ function apiCall(host, method, body, clock) {
     if (clock) options.responseHeaders = ['date'];
     return request(host, api + method, options).then(response => {
         if (response.status >= 400) successful(response);
-        if (clock) clock.now = time(response.headers && response.headers.date);
+        if (clock) {
+            clock.now = time(response.headers && response.headers.date);
+            clock.receivedAt = Number.isSafeInteger(response.receivedAt) && response.receivedAt > 0 ? response.receivedAt : undefined;
+        }
         let payload;
         try { payload = JSON.parse(response.body); } catch (_) { payload = undefined; }
         if (object(payload) && object(payload.error)) fail(apiError(payload.error));
@@ -591,7 +594,10 @@ function time(value) {
 }
 function isoDate(value) { return time(value) ? value : undefined; }
 // A time by this device's clock as the server's, whose Date has whole seconds.
-function serverTime(deviceAt, now, round) { return now - Math.max(0, (round || Math.floor)((Date.now() - deviceAt) / 1000)) * 1000; }
+function serverTime(deviceAt, clock, round) {
+    const age = (clock.receivedAt || Date.now()) - deviceAt;
+    return clock.now - Math.max(0, (round || Math.floor)(age / 1000)) * 1000;
+}
 // On an episode list from the first add-on for its title: the add-ons it was chosen from. No WeakSet or WeakMap holds
 // this, because Qt 6.12's garbage collector leaves dead entries in both and the next lookup crashes.
 const ticksOrder = Symbol('ticksOrder');
@@ -1494,12 +1500,12 @@ export function createSource(configuration, sourceHost) {
             active();
             const record = found || fresh;
             // The entry's own change date decides: lastWatched can be a release date ahead of it. HTTP Date has whole seconds.
-            if (!record || found && deviceAt !== undefined && time(found._mtime) > serverTime(deviceAt, clock.now)) return undefined;
+            if (!record || found && deviceAt !== undefined && time(found._mtime) > serverTime(deviceAt, clock)) return undefined;
             if (![undefined, null, ''].includes(record.state.watched) && !decodeWatched(record.state.watched)) fail('invalid_request');
             const updated = JSON.parse(JSON.stringify(record)), now = new Date(clock.now).toISOString();
             if (!found) updated._ctime = now;
             updated.state = Object.assign(blankState(), updated.state);
-            const changed = change(updated, updated.state, target, now, !!found, parent);
+            const changed = change(updated, updated.state, target, now, !!found, parent, clock);
             if (changed === false) return undefined;
             if (changed === 'settled') return found;
             updated._mtime = typeof changed === 'number' ? new Date(changed).toISOString() : now;
@@ -1668,12 +1674,12 @@ export function createSource(configuration, sourceHost) {
     // date what they did offline: what happened after that, here or elsewhere, still counts as newer.
     function latePlays(plays, host) {
         const results = [], marked = plays.find(play => play.played && play.target.video);
-        return writeLibrary((marked || plays[0]).itemId, host, true, (record, state, target, now, exists, parent) => {
+        return writeLibrary((marked || plays[0]).itemId, host, true, (record, state, target, now, exists, parent, clock) => {
             const found = exists ? time(record._mtime) : 0;
             let last = 0, written = false;
             plays.forEach(play => {
                 // A date still to come, from a clock put right since, says nothing: it changes no entry the account has.
-                const ahead = exists && play.deviceAt > Date.now() + lateSlackMs, at = serverTime(play.deviceAt, time(now), Math.ceil);
+                const ahead = exists && play.deviceAt > Date.now() + lateSlackMs, at = serverTime(play.deviceAt, clock, Math.ceil);
                 const result = ahead ? 'superseded' : latePlay(record, state, play, at, found, now, parent);
                 if (result === 'moved') last = Math.max(last, at);
                 written = written || result === 'moved' || result === 'ticked';
