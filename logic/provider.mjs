@@ -1957,17 +1957,22 @@ export function createSource(configuration, sourceHost) {
             const playerDuration = args.runtimeTicks !== undefined && args.runtimeTicks !== null ? positionMs(args.runtimeTicks) : 0;
             if (args.deviceAt !== undefined && (!Number.isSafeInteger(args.deviceAt) || args.deviceAt <= 0)) fail('invalid_request');
             const now = args.deviceAt || Date.now(), previous = reports.get(args.itemId);
-            const last = previous && previous.session === config.account && previous.play === args.playSessionId ? previous : null;
+            const last = previous && !previous.stopped && previous.session === config.account && previous.play === args.playSessionId ? previous : null;
             if (args.event === 'progress' && !progressDue(last, position, args.paused === true, args.reason, now)) return {};
             const elapsed = last && args.event !== 'start' ? Math.max(0, now - last.at + 5000) : 0;
             const attempt = { at: now, position: position, playerDuration: playerDuration, elapsed: elapsed,
                 paused: args.paused === true, saved: false, session: config.account, play: args.playSessionId };
             reports.delete(args.itemId);
-            if (args.event !== 'stop') reports.set(args.itemId, attempt);
+            attempt.stopped = args.event === 'stop';
+            if (!attempt.stopped || args.deviceAt !== undefined) reports.set(args.itemId, attempt);
             if (reports.size > 64) reports.delete(reports.keys().next().value);
             return writeLibrary(args.itemId, host, true, (record, state, target, date, exists) =>
-                playback(record, state, target, exists, date, args, attempt), args.deviceAt).then(() => {
+                playback(record, state, target, exists, date, args, attempt), args.deviceAt).then(written => {
                 attempt.saved = true;
+                if (attempt.stopped && written) {
+                    attempt.modified = time(written._mtime);
+                    attempt.video = written.state.video_id;
+                }
                 return {};
             }, error => {
                 if (error.message !== 'http_401' && !cancelled(error))
@@ -1991,9 +1996,19 @@ export function createSource(configuration, sourceHost) {
         },
         played: (args, host) => {
             if (typeof args.value !== 'boolean') fail('invalid_value');
-            return writeLibrary(args.itemId, host, args.value, (record, state, target, now, exists, parent) =>
-                markPlayed(record, state, target, args.value, now, parent && episodeState(parent, state, target)),
-            undefined, true).then(written => { if (!written) fail('item_not_found'); return {}; });
+            const at = args.deviceAt;
+            if (at !== undefined && (!args.value || !Number.isSafeInteger(at) || at <= 0)) fail('invalid_request');
+            return writeLibrary(args.itemId, host, args.value, (record, state, target, now, exists, parent, clock) => {
+                // Only automatic marks carry a date. Our own delayed stop can have a later modification date.
+                if (at !== undefined && exists) {
+                    const stop = reports.get(args.itemId);
+                    if (stop && stop.stopped && stop.session === config.account && stop.at === at && stop.saved) {
+                        if (stop.modified !== time(record._mtime) || stop.position !== state.timeOffset || stop.video !== state.video_id)
+                            return 'settled';
+                    } else if (time(record._mtime) > serverTime(at, clock)) return 'settled';
+                }
+                return markPlayed(record, state, target, args.value, now, parent && episodeState(parent, state, target));
+            }, undefined, true).then(written => { if (!written) fail('item_not_found'); return {}; });
         },
         pastPlays: (args, host) => {
             const session = config.account, entries = new Map(), results = [];

@@ -76,6 +76,30 @@ const agoOf = (f, value) => (f.now - Date.parse(value)) / minute;
 const richer = f => Object.assign({}, f.metas.tt2001, { videos: [special(1)].concat(f.metas.tt2001.videos) });
 const allowSecond = f => f.source.approveOrigin({ origin: 'https://second.example', purpose: 'connection' }, f.host);
 const cases = {
+    staleCompletion(f) {
+        elsewhere(f, 'tt1001', 0.05, 'tt1001', { timeOffset: 900000 });
+        const deviceAt = f.now - 9000;
+        return report(f, 'stop', 0, 2300, { deviceAt: deviceAt })
+            .then(() => check(!f.puts.length))
+            .then(() => f.source.played({ itemId: movie, value: true, deviceAt: deviceAt }, f.host))
+            .then(() => check(!f.puts.length))
+            .then(() => f.source.played({ itemId: movie, value: true }, f.host))
+            .then(() => check(f.saved() === 0));
+    },
+    delayedCompletion(f) {
+        const deviceAt = f.now - 9000;
+        return report(f, 'stop', 0, 2300, { deviceAt: deviceAt })
+            .then(() => f.source.played({ itemId: movie, value: true, deviceAt: deviceAt }, f.host))
+            .then(() => check(f.puts.length === 2 && f.saved() === 0));
+    },
+    interveningPlay(f) {
+        const deviceAt = f.now;
+        return report(f, 'stop', 0, 2300).then(() => {
+            f.now += 5000;
+            elsewhere(f, 'tt1001', 0, 'tt1001', { timeOffset: 900000 });
+            return f.source.played({ itemId: movie, value: true, deviceAt: deviceAt }, f.host);
+        }).then(() => check(f.puts.length === 1));
+    },
     slowBody(f) {
         elsewhere(f, 'tt1001', 1.05, null, { timeOffset: 5000 });
         intercept(f, '/datastoreGet', next => next().then(response => {
