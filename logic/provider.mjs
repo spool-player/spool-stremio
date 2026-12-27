@@ -1354,6 +1354,7 @@ export function createSource(configuration, sourceHost) {
         // A series' position and watch count belong to its last episode, not the whole series.
         if (record.type !== 'series')
             defined(result, { played: watched(record), playCount: milliseconds(state.timesWatched), resumeTicks: ticks(state.timeOffset) });
+        else defined(result, { played: seriesPlayed(record) });
         return result;
     }
     function cachedMeta(type, id) {
@@ -1435,6 +1436,7 @@ export function createSource(configuration, sourceHost) {
             defined(result, { datePlayed: isoDate(state.lastWatched) });
             if (record.type !== 'series') defined(result, { played: watched(record), playCount: milliseconds(state.timesWatched),
                 resumeTicks: ticks(state.timeOffset) });
+            else defined(result, { played: seriesPlayed(record) });
             return result;
         }, error => {
             // Metadata stays usable without the library; Continue Watching reports an expired session.
@@ -1487,7 +1489,7 @@ export function createSource(configuration, sourceHost) {
         let fresh, parent;
         const next = previous.catch(() => {}).then(() => {
             active();
-            if (!marks || !target.video && target.season === undefined) return undefined;
+            if (!marks || !target.video && (target.type !== 'series' || marks === 'late')) return undefined;
             return starting.then(() => accountOrder.length || refresh(network(host)).catch(step('read')))
                 .then(() => meta({ itemId: key([target.type, target.id]) }, host, true)).then(value => { parent = value; }, error => {
                     if (!['metadata_unavailable', 'invalid_metadata'].includes(error.message)) throw error;
@@ -1568,11 +1570,26 @@ export function createSource(configuration, sourceHost) {
         });
     }
     // The episodes a mark covers, one or a season's, and the ticks as stored. Refused where either is unsure.
-    function episodeState(parent, state, target) {
+    function releasedBy(video, cutoff) {
+        const released = time(video.released);
+        return !!released && released <= cutoff;
+    }
+    function seriesPlayed(record) {
+        if (!record.state.watched) return undefined;
+        const parent = cachedMeta('series', record._id), ids = tickIds(parent);
+        if (!ids.length) return undefined;
+        const parsed = parseWatched(record.state.watched, ids);
+        if (parsed.status !== 'ok' || parsed.incomplete) return undefined;
+        const now = Date.now(), released = new Set(episodesOf(parent).filter(video => releasedBy(video, now)).map(video => video.id));
+        return released.size ? ids.every((id, i) => !released.has(id) || watchedAt(parsed, i)) : undefined;
+    }
+    function episodeState(parent, state, target, now) {
         // The add-ons changed since the list was fetched. Trying again gets the right one.
         if (parent[ticksOrder] && parent[ticksOrder] !== config.addons) fail('configuration_changed');
         const ids = tickIds(parent), videos = new Map(episodesOf(parent).map(entry => [entry.id, entry]));
-        const marked = ids.filter(id => target.video ? id === target.video : episodeNumber(videos.get(id).season) === target.season);
+        const cutoff = time(now);
+        const marked = ids.filter(id => target.video ? id === target.video : target.season === undefined
+            ? releasedBy(videos.get(id), cutoff) : episodeNumber(videos.get(id).season) === target.season);
         // Before a series has ticks, a flag says whether its current episode was watched.
         const first = !state.watched && milliseconds(state.flaggedWatched) ? setWatched(null, ids, state.video_id, true) : null;
         const parsed = parseWatched(first || state.watched, ids);
@@ -1617,7 +1634,7 @@ export function createSource(configuration, sourceHost) {
         if (episode) {
             // The place moves with a mark, or when its own episode is unmarked. Unmarking a season only takes ticks.
             const { ids, videos, marked, parsed } = episode;
-            const current = marked.includes(state.video_id) && (value || !!target.video);
+            const current = marked.includes(state.video_id) && (target.video || value && target.season !== undefined);
             if (!value && !current && !marked.some(id => getWatched(parsed, ids, id))) fail('item_not_found');
             state.watched = setWatched(state.watched, ids, marked, value, parsed);
             if (!state.watched) fail('invalid_request');
@@ -1630,11 +1647,9 @@ export function createSource(configuration, sourceHost) {
         } else if (value) {
             state.lastWatched = now;
         }
-        // Marking a whole series counts it as watched and says nothing about the episode in progress.
-        const whole = !episode && record.type === 'series';
         if (value) {
-            if (whole || !milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
-            if (!whole) state.flaggedWatched = 1;
+            if (!milliseconds(state.flaggedWatched)) state.timesWatched = milliseconds(state.timesWatched) + 1;
+            state.flaggedWatched = 1;
         } else {
             if (!episode) state.timesWatched = 0;
             state.timeWatched = state.flaggedWatched = 0;
@@ -2007,7 +2022,7 @@ export function createSource(configuration, sourceHost) {
                             return 'settled';
                     } else if (time(record._mtime) > serverTime(at, clock)) return 'settled';
                 }
-                return markPlayed(record, state, target, args.value, now, parent && episodeState(parent, state, target));
+                return markPlayed(record, state, target, args.value, now, parent && episodeState(parent, state, target, now));
             }, undefined, true).then(written => { if (!written) fail('item_not_found'); return {}; });
         },
         pastPlays: (args, host) => {

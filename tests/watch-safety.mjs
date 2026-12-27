@@ -236,11 +236,22 @@ const cases = {
         return mark(f, 2).then(() => check(ticked(f) === 'tt2001:1:1,tt2001:1:2')).then(() => mark(f, 1, false))
             .then(() => check(ticked(f) === 'tt2001:1:2'));
     },
-    // Marking the whole series says nothing about the episode in progress.
+    // A whole-series change ticks released episodes and leaves the place alone.
     wholeSeries(f) {
-        return f.source.played({ itemId: show, value: true }, f.host).then(() => {
-            const state = series(f).state;
-            check(state.timesWatched === 1 && !state.flaggedWatched && !state.watched && state.timeOffset === 0);
+        const change = value => f.source.played({ itemId: show, value: value }, f.host);
+        const detail = () => f.source.details({ itemId: show }, f.host);
+        return change(true).then(() => {
+            check(ticked(f) === 'tt2001:1:1,tt2001:1:2' && f.saved() === 600000);
+            return f.start();
+        }).then(detail).then(result => {
+            check(result.item.played === true);
+            return f.source.episodes({ seriesId: show }, f.host);
+        }).then(page => {
+            check(page.items.filter(row => row.played).length === 2);
+            return change(false);
+        }).then(detail).then(result => {
+            check(result.item.played === false && ticked(f) === '' && f.saved() === 600000);
+            check(series(f).state.video_id === 'tt2001:1:1');
         });
     },
     // One title no add-on knows is left out; the rest of the batch still answers.
