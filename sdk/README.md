@@ -48,7 +48,7 @@ assets/            icon and anything else the screens show
   remain opaque transport names; existing `.tar.zst` releases stay valid.
 - `format: 3` is the only package schema gate. The manifest has no `api` or
   `extensions` fields; packages containing either are rejected.
-- `capabilities` is required: an array of at most 25 known names, with no
+- `capabilities` is required: an array of at most 26 known names, with no
   duplicate or non-string entries. A host that does not know one refuses the
   package. Use `[]` when the provider needs none.
   Account availability is reported separately; see [Capabilities](#capabilities).
@@ -86,6 +86,15 @@ use with file and line.
 | Sockets | `host.socket` on the source host, four per account |
 | Timers | `host.delay`: 0–60 s on the source host, 0–10 s in an operation, 16 pending |
 | Results | 50,000 values, depth 20, arrays of 10,000, 4 MiB of text; ticks as decimal strings |
+
+Since Spool 0.13, cancelling an operation rejects each pending host call once
+with the string `action_cancelled`. Its deadline rejects them with
+`operation_timeout`. Requests on the source host live on.
+
+Spool 0.13 sends writes such as marks, reports and collection edits once per
+request, even over GET. Spool can still retry a report or an offline play.
+For a write on the source host or in a custom operation, pass `{retry: false}`
+to `host.http`. Older hosts ignore the option.
 
 This is a reviewed, in-process profile, not a sandbox: install providers you trust.
 
@@ -300,8 +309,9 @@ With `downloads`, add `browserDownload` to `optionalCapabilities` and offer it i
 `describe` when granted. Desktop hosts call `browserDownload({itemId, mode: "original"}, host)`
 with the same picker replies as `download`. Check download permission and return a fresh
 `{url, signedIn}` for the original file on an approved HTTP(S) origin, without headers.
-Set `signedIn` to true for a reusable sign-in. Never log the link. The host asks before
-opening such a link for the first time per account in this session.
+Set `signedIn` to true for a sign-in that works more than once, even one that expires.
+Never log the link. The host asks before opening such a link for the first time per
+account in this session.
 
 ## Offline downloads
 
@@ -436,6 +446,13 @@ device's, which may be wrong by hours: use it for the time between two reports, 
 correct it by the server's `Date` before comparing it with a server time. Never
 store a time later than the server's now.
 
+Since Spool 0.13, an automatic `played` mark carries the stop's `deviceAt`
+through retries. Marks by hand and unmarks omit it. To compare clocks, pair
+`response.headers.date` with `response.receivedAt`, sampled when the final
+response headers arrived, even after a retry. Both device times are positive
+safe integers in UTC milliseconds since the epoch. Older hosts and responses
+without a sample omit the field.
+
 ## Account health
 
 Tell Spool how an account is doing with `host.emit('status', {issues})` (see
@@ -545,6 +562,10 @@ of thousands of titles never has to be walked from the top. Optional
 it the letter rail is exact, without it Spool estimates and corrects itself as
 rows arrive.
 
+Since Spool 0.13 a short opening page continues by cursor. Spool fills later
+blocks by cursor before treating them as loaded. Omit `seekable` if filtering
+breaks the link between a title and its offset.
+
 `Item.playable: false` marks a result this source can describe but not play,
 such as a catalogue entry with no stream source behind it. Leave it out, or send
 `true`, for anything that resolves to media. Search merges one title found on
@@ -561,11 +582,11 @@ missing rows.
 
 ## Capabilities
 
-Manifest `capabilities` declares package features using these 25 names:
+Manifest `capabilities` declares package features using these 27 names:
 
 | Area | Names |
 | --- | --- |
-| Baseline account features | `search`, `userState`, `reporting`, `segments`, `groupPlayback`, `remoteControl`, `streamQuality`, `trickplay`, `speedTest`, `downloads`, `downloadTranscode`, `discovery` |
+| Baseline account features | `search`, `searchItemTypes`, `userState`, `reporting`, `segments`, `groupPlayback`, `remoteControl`, `streamQuality`, `trickplay`, `speedTest`, `downloads`, `downloadTranscode`, `browserDownload`, `discovery` |
 | Catalogue and queue | `artworkOwners`, `suggestions`, `itemActions`, `collectionEditing`, `playbackQueueReporting` |
 | Preferences and storage | `playbackPreferences`, `settingsStorage` |
 | Network and account | `remoteTargets`, `httpMetadata`, `originGrants`, `lanProbe`, `accountActivation` |
@@ -753,7 +774,13 @@ library, so a provider can use it without a host version check.
 
 `suggestions` provides a bounded recommendation set. No effective capability means
 no suggestions section; Continue Watching is not substituted. Search remains
-a bounded top-N query with progressive account delivery.
+a bounded top-N query with progressive account delivery; offering `searchItemTypes`
+says `search` honours both `includeItemTypes` and `excludeItemTypes` using
+`Item.type` names. Apply exclusions after inclusions, before the limit. Omitted
+inclusions allow every type. Spool requests up to 301 matches, including one
+extra match to tell whether the viewer has seen the entire result. When several kinds
+match, give each a place before one fills the answer. A full mixed answer
+can leave any kind incomplete.
 
 `itemActions` fetches permission-aware actions when a menu opens.
 `collectionEditing` edits container-local occurrence IDs, preserving
@@ -870,6 +897,10 @@ section inside the dropdown; `provider.complete`/`close` returns to shared devic
 controls. Use layouts that adapt to the available width and height. Full-page
 remote controls can also open the same component as a modal overlay. Providers
 never need to navigate a shell route to add these controls.
+
+When a target's `id` identifies a session, include an opaque `deviceId` stable
+across sessions of the same device within this account. Spool can then reconnect
+after a restart. Omit it if unknown. Display names do not identify devices.
 
 ### Private account activation
 
