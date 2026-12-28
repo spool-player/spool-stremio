@@ -2,7 +2,7 @@
   "format": 3,
   "id": "spool.stremio",
   "name": "Stremio",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "publisher": "Spool",
   "summary": "Your Stremio account: add-ons, library and progress, with your own streaming server",
   "homepage": "https://github.com/spool-player/spool-stremio",
@@ -17,6 +17,7 @@
     "reporting"
   ],
   "optionalCapabilities": [
+    "browserDownload",
     "searchItemTypes"
   ],
   "origins": [

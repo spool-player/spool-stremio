@@ -822,6 +822,7 @@ export function createSource(configuration, sourceHost) {
         }
         if (declared.downloads === true && config.addons.some(addon => addon.manifest.resources.some(resource =>
             (typeof resource === 'string' ? resource : resource.name) === 'stream'))) offers.downloads = true;
+        if (offers.downloads && declared.browserDownload === true) offers.browserDownload = true;
         return offers;
     }
     // Account add-ons change remotely, so their rows keep IDs by add-on rather than position.
@@ -1231,7 +1232,7 @@ export function createSource(configuration, sourceHost) {
             return rows.length ? rows : undefined;
         });
     }
-    function resolve(args, host, download) {
+    function resolve(args, host, download, browser) {
         if (download && args.mode !== 'original') fail('download_transcode_unavailable');
         if (!download && args.forceTranscode) fail('transcode_unavailable');
         const snapshot = config;
@@ -1264,6 +1265,8 @@ export function createSource(configuration, sourceHost) {
         }
         function open(choice, file, lookup) {
             current(snapshot);
+            if (browser && (choice.kind !== 'HTTP' || Object.keys(choice.headers || {}).length))
+                fail('download_unavailable');
             if (choice.kind === 'Torrent' && (file === undefined || file === null)) return { pick: { kind: 'torrent', itemId: args.itemId,
                 stream: choice.id, download: !!download } };
             function consent(origin) {
@@ -1307,6 +1310,7 @@ export function createSource(configuration, sourceHost) {
                         ? finiteSize(contentLength) : undefined) : undefined;
                     if (download) {
                         if (!Number.isSafeInteger(size) || size <= 0) fail('download_not_finite');
+                        if (browser) return { url: result.url, signedIn: false };
                         return { url: result.url, headers: result.headers, container: result.container,
                             size: size };
                     }
@@ -2241,6 +2245,7 @@ export function createSource(configuration, sourceHost) {
             });
         },
         resolve: (args, host) => resolve(args, host, false),
+        browserDownload: (args, host) => resolve(Object.assign({}, args, { mode: 'original' }), host, true, true),
         download: (args, host) => resolve(args, host, true)
     };
 }

@@ -108,7 +108,8 @@ export function run() {
                 { name: 'HTTP original', url: 'https://media.example/film.mp4?token=private', behaviorHints: { proxyHeaders: { request: { Authorization: 'Bearer private' } } } },
                 { name: 'Torrent original', infoHash: hash, fileIdx: 1, sources: ['udp://tracker.example:80'] },
                 { name: 'Browser', externalUrl: 'https://browser.example/watch' },
-                { name: 'HLS', url: 'https://media.example/live.m3u8' }
+                { name: 'HLS', url: 'https://media.example/live.m3u8' },
+                { name: 'Public', url: 'https://media.example/public.mp4' }
             ] };
             else if (url === server + '/' + hash + '/create') {
                 const request = JSON.parse(options.body);
@@ -124,7 +125,7 @@ export function run() {
     };
     const source = createSource({}, host);
     const setup = { addons: [origin + '/private-config/manifest.json'], server: server, imageOrigins: [] };
-    let itemId, directId, torrentId, hlsId, seriesId;
+    let itemId, publicId, directId, torrentId, hlsId, seriesId;
     return source.inspectConnections(setup, host).then(inspected => {
         check(inspected.origins.length === 1 && inspected.origins[0] === 'https://catalog.example', 'discover exact catalogue destination');
         check(!requests.some(request => request.url.startsWith('https://catalog.example')), 'discovery never contacts unapproved redirect destination');
@@ -180,6 +181,7 @@ export function run() {
             check(result.pick.kind === 'stream', 'provider-owned stream picker requested');
             return source.streams({ itemId: itemId }, host);
         }).then(result => {
+            publicId = result.items[4].id;
             directId = result.items[0].id; torrentId = result.items[1].id; hlsId = result.items[3].id;
             check(result.items[2].disabled && result.items[2].reason === 'unsupported_stream', 'unsupported streams visible and unavailable');
             check(directId.indexOf('private') < 0, 'choice IDs never expose configured URLs');
@@ -199,6 +201,11 @@ export function run() {
             return source.download({ itemId: itemId, stream: directId, mode: 'original' }, host);
         }).then(result => {
             check(result.container === 'mp4' && result.size === 1234, 'finite original download');
+            return source.browserDownload({ itemId: itemId, stream: publicId }, host);
+        }).then(link => {
+            check(link.url === 'https://media.example/public.mp4' && link.signedIn === false, 'header-free browser file');
+            return rejection(() => source.browserDownload({ itemId: itemId, stream: directId }, host), 'download_unavailable');
+        }).then(() => {
             return rejection(() => source.download({ itemId: itemId, stream: hlsId, mode: 'original' }, host), 'download_not_finite');
         }).then(() => source.resolve({ itemId: itemId, stream: hlsId }, host)).then(result => {
             check(result.source === undefined && result.delivery === undefined,

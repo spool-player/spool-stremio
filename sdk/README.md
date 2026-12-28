@@ -294,6 +294,15 @@ server's own default applies.
 - Mark a subtitle `external`, with a `url`, only when it comes as a file beside
   the stream. Spool shows and hides those without resolving again.
 
+## Browser downloads
+
+With `downloads`, add `browserDownload` to `optionalCapabilities` and offer it in
+`describe` when granted. Desktop hosts call `browserDownload({itemId, mode: "original"}, host)`
+with the same picker replies as `download`. Check download permission and return a fresh
+`{url, signedIn}` for the original file on an approved HTTP(S) origin, without headers.
+Set `signedIn` to true for a reusable sign-in. Never log the link. The host asks before
+opening such a link for the first time per account in this session.
+
 ## Offline downloads
 
 Declare and offer `downloads` for original media and additionally `downloadTranscode`
