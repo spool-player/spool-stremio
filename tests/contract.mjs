@@ -175,8 +175,8 @@ export function run() {
             check(result.item.posterTag === meta.poster, 'approved artwork enabled');
             return source.episodes({ seriesId: JSON.stringify(['series', 'tt003']), limit: 12 }, host);
         }).then(result => {
-            check(result.items.map(row => row.title).join() === 'V11,V0,V1,V2,V3,V4,V5,V6,V7,V8,V9,V10',
-                'unnumbered episodes follow release date then original order');
+            check(result.items.map(row => row.title).join() === 'V0,V1,V2,V3,V4,V5,V6,V7,V8,V9,V10,V11',
+                'unnumbered channel videos keep the add-on order');
             seriesId = JSON.stringify(['series', 'tt002']);
             return source.seasons({ seriesId: seriesId, limit: 10 }, host);
         }).then(result => {

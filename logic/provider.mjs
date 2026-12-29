@@ -2216,9 +2216,10 @@ export function createSource(configuration, sourceHost) {
             const season = args.seasonId ? unpack(args.seasonId, 2) : null;
             if (season && (season.length !== 2 || season[0] !== args.seriesId || episodeNumber(season[1]) === undefined)) fail('invalid_item_id');
             const videos = episodesOf(value).filter(entry => !season || episodeNumber(entry.season) === Number(season[1]));
-            stableSort(videos, (a, b) => seasonOrder(episodeNumber(a.season), episodeNumber(b.season))
-                || (episodeNumber(a.episode) ?? Infinity) - (episodeNumber(b.episode) ?? Infinity)
-                || time(a.released) - time(b.released));
+            if (videos.some(video => episodeNumber(video.season) !== undefined || episodeNumber(video.episode) !== undefined))
+                stableSort(videos, (a, b) => seasonOrder(episodeNumber(a.season), episodeNumber(b.season))
+                    || (episodeNumber(a.episode) ?? Infinity) - (episodeNumber(b.episode) ?? Infinity)
+                    || time(a.released) - time(b.released));
             const series = unpack(args.seriesId, 2)[1];
             const session = config.account, loaded = session ? libraryItems(host).then(items => starting.then(() => items.get(series)), error => {
                 if (cancelled(error)) throw error;
