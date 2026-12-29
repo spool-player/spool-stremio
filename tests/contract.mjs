@@ -21,7 +21,7 @@ const series = { id: 'tt002', name: 'Legal Test Series', type: 'series', videos:
     { id: 'tt002:0:1', season: 0, episode: 1 },
     { id: 'tt002:2:1', season: 2, episode: 1 },
     { id: 'tt002:1:2', season: 1, episode: 2, title: 'Second episode', released: '2099-01-01T00:00:00Z' },
-    { id: 'tt002:1:1', season: 1, episode: 1, title: 'First episode' }
+    { id: 'tt002:1:1', season: 1, episode: 1, title: 'First episode', released: new Date(Date.now() + 5 * 3600000).toISOString() }
 ] };
 const manifest = { id: 'test.addon', name: 'Test Add-on', version: '1.0.0', resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: [
@@ -106,6 +106,10 @@ export function run() {
             else if (url.indexOf('/catalog/movie/') >= 0) body = { metas: [meta, { id: 'tt003', name: 'Second Film' }] };
             else if (url.indexOf('/catalog/series/') >= 0) body = { metas: [series] };
             else if (url.endsWith('/meta/movie/tt001.json')) body = { meta: meta };
+            else if (url.endsWith('/meta/series/tt003.json')) body = { meta: {
+                id: 'tt003', type: 'series', name: 'Unnumbered', videos: Array.from({ length: 12 }, (_, i) => ({
+                    id: 'tt003:' + i, title: 'V' + i, released: i === 11 ? '2020-01-01' : '2021-01-01'
+                })) } };
             else if (url.endsWith('/meta/series/tt002.json')) body = { meta: series };
             else if (url.indexOf('/stream/') >= 0) body = { streams: [
                 { name: 'HTTP original', url: 'https://media.example/film.mp4?token=private', behaviorHints: { proxyHeaders: { request: { Authorization: 'Bearer private' } } } },
@@ -169,6 +173,10 @@ export function run() {
             return source.details({ itemId: itemId }, host);
         }).then(result => {
             check(result.item.posterTag === meta.poster, 'approved artwork enabled');
+            return source.episodes({ seriesId: JSON.stringify(['series', 'tt003']), limit: 12 }, host);
+        }).then(result => {
+            check(result.items.map(row => row.title).join() === 'V11,V0,V1,V2,V3,V4,V5,V6,V7,V8,V9,V10',
+                'unnumbered episodes follow release date then original order');
             seriesId = JSON.stringify(['series', 'tt002']);
             return source.seasons({ seriesId: seriesId, limit: 10 }, host);
         }).then(result => {

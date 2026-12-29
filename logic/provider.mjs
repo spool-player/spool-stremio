@@ -589,6 +589,11 @@ function positionMs(value) {
     if (!Number.isSafeInteger(result)) fail('invalid_position');
     return result;
 }
+// Qt does not preserve the input order of equal rows.
+function stableSort(rows, compare) {
+    const order = new Map(rows.map((row, i) => [row, i]));
+    return rows.sort((a, b) => compare(a, b) || order.get(a) - order.get(b));
+}
 function time(value) {
     const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
     return Number.isFinite(parsed) ? parsed : 0;
@@ -982,7 +987,7 @@ export function createSource(configuration, sourceHost) {
             seasonId: season === undefined ? undefined : key([parentId, String(season)]), season: season, episode: episode,
             overview: words(entry.overview) || '', thumbTag: image(entry.thumbnail), posterTag: image(parent.poster),
             premiereDate: words(entry.released) };
-        if (time(entry.released) > Date.now()) result.virtual = true;
+        if (time(entry.released) > Date.now() + 24 * 60 * 60 * 1000) result.virtual = true;
         if (lookupOnly('series', entry.id)) result.playable = false;
         return result;
     }
@@ -1422,8 +1427,8 @@ export function createSource(configuration, sourceHost) {
     function libraryInParts(host, session) {
         return apiCall(host, 'datastoreMeta', { authKey: session.authKey, collection: 'libraryItem' }).then(meta => {
             if (!Array.isArray(meta)) fail('invalid_response');
-            const ids = meta.filter(entry => Array.isArray(entry) && identifier(entry[0]) && entry[0].length <= 512)
-                .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0)).slice(0, libraryLimit).map(entry => entry[0]);
+            const valid = meta.filter(entry => Array.isArray(entry) && identifier(entry[0]) && entry[0].length <= 512);
+            const ids = stableSort(valid, (a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0)).slice(0, libraryLimit).map(entry => entry[0]);
             const parts = [];
             for (let index = 0; index < ids.length; index += libraryPart)
                 parts.push({ index: parts.length, ids: ids.slice(index, index + libraryPart) });
@@ -1655,7 +1660,7 @@ export function createSource(configuration, sourceHost) {
                     && milliseconds(record.state.timeOffset) > 0 && isNextUp(record) === upcoming)
                     rows.push({ record: record, at: time(record._mtime) || time(record.state.lastWatched) });
             });
-            rows.sort((a, b) => b.at - a.at);
+            stableSort(rows, (a, b) => b.at - a.at);
             return localPage(rows, args, row => resumeEntry(row.record, upcoming));
         });
     }
@@ -1994,7 +1999,7 @@ export function createSource(configuration, sourceHost) {
                 if (ready.length) {
                     const addons = config.addons.concat(ready);
                     // Back in the account's order at once: the first add-on for a title decides its ticks.
-                    if (accountOrder.length) addons.sort((a, b) => accountOrder.indexOf(a.url) - accountOrder.indexOf(b.url));
+                    if (accountOrder.length) stableSort(addons, (a, b) => accountOrder.indexOf(a.url) - accountOrder.indexOf(b.url));
                     config = Object.assign({}, config, { approvedOrigins: unique(config.approvedOrigins.concat(origin)),
                         addons: addons, pendingAddons: config.pendingAddons.filter(addon => ready.indexOf(addon) < 0) });
                     reset();
@@ -2211,8 +2216,9 @@ export function createSource(configuration, sourceHost) {
             const season = args.seasonId ? unpack(args.seasonId, 2) : null;
             if (season && (season.length !== 2 || season[0] !== args.seriesId || episodeNumber(season[1]) === undefined)) fail('invalid_item_id');
             const videos = episodesOf(value).filter(entry => !season || episodeNumber(entry.season) === Number(season[1]));
-            videos.sort((a, b) => seasonOrder(episodeNumber(a.season), episodeNumber(b.season))
-                || (episodeNumber(a.episode) ?? Infinity) - (episodeNumber(b.episode) ?? Infinity));
+            stableSort(videos, (a, b) => seasonOrder(episodeNumber(a.season), episodeNumber(b.season))
+                || (episodeNumber(a.episode) ?? Infinity) - (episodeNumber(b.episode) ?? Infinity)
+                || time(a.released) - time(b.released));
             const series = unpack(args.seriesId, 2)[1];
             const session = config.account, loaded = session ? libraryItems(host).then(items => starting.then(() => items.get(series)), error => {
                 if (cancelled(error)) throw error;
