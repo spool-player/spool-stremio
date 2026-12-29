@@ -347,11 +347,12 @@ function catalogAndEpisodes() {
     }).then(page => {
         equal([page.items, page.exhausted], [[], true], 'a null catalogue list is empty');
     }).then(() => source.seasons({ seriesId: show, limit: 1 }, host)).then(page => {
-        equal(page.items.map(item => [item.season, item.title]), [[0, 'Specials']], 'specials and season pagination');
-        return source.seasons({ seriesId: show, cursor: page.cursor }, host);
-    }).then(page => {
         equal(page.items.map(item => item.season), [2], 'string season normalized and duplicate entry omitted');
-        return source.episodes({ seriesId: show, seasonId: page.items[0].id }, host);
+        const seasonId = page.items[0].id;
+        return source.seasons({ seriesId: show, cursor: page.cursor }, host).then(last => {
+            equal(last.items.map(item => [item.season, item.title]), [[0, 'Specials']], 'specials and season pagination');
+            return source.episodes({ seriesId: show, seasonId: seasonId }, host);
+        });
     }).then(page => {
         equal(page.items.map(item => [item.title, item.seriesName, item.season, item.episode]), [['Episode 1', 'Series', 2, 1]],
             'episode maps to actual parent and season');

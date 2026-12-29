@@ -18,7 +18,10 @@ const origin = 'https://addon.example';
 const server = 'http://127.0.0.1:11470';
 const meta = { id: 'tt001', name: 'Legal Test Film', type: 'movie', poster: 'https://images.example/poster.jpg', releaseInfo: '2020' };
 const series = { id: 'tt002', name: 'Legal Test Series', type: 'series', videos: [
-    { id: 'tt002:1:1', season: 1, episode: 1, title: 'First episode' }, { id: 'tt002:1:2', season: 1, episode: 2, title: 'Second episode' }
+    { id: 'tt002:0:1', season: 0, episode: 1 },
+    { id: 'tt002:2:1', season: 2, episode: 1 },
+    { id: 'tt002:1:2', season: 1, episode: 2, title: 'Second episode', released: '2099-01-01T00:00:00Z' },
+    { id: 'tt002:1:1', season: 1, episode: 1, title: 'First episode' }
 ] };
 const manifest = { id: 'test.addon', name: 'Test Add-on', version: '1.0.0', resources: ['catalog', 'meta', 'stream'],
     types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: [
@@ -169,8 +172,12 @@ export function run() {
             seriesId = JSON.stringify(['series', 'tt002']);
             return source.seasons({ seriesId: seriesId, limit: 10 }, host);
         }).then(result => {
-            check(result.items.length === 1 && result.items[0].season === 1, 'actual seasons');
-            return source.episodes({ seriesId: seriesId, seasonId: result.items[0].id, limit: 1 }, host);
+            check(result.items.map(row => row.season).join() === '1,2,0', 'specials follow numbered seasons');
+            return source.episodes({ seriesId: seriesId, limit: 10 }, host);
+        }).then(result => {
+            check(result.items.map(row => row.season + '.' + row.episode).join() === '1.1,1.2,2.1,0.1'
+                && result.items[1].virtual === true && !result.items[0].virtual, 'future episodes and viewing order');
+            return source.episodes({ seriesId: seriesId, seasonId: result.items[0].seasonId, limit: 1 }, host);
         }).then(result => {
             check(result.items[0].episode === 1 && !result.exhausted, 'episode metadata and paging');
             return source.details({ itemId: result.items[0].id }, host);

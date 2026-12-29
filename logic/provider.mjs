@@ -971,6 +971,9 @@ export function createSource(configuration, sourceHost) {
         if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
         return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
     }
+    function seasonOrder(a, b) {
+        return (a || Infinity) - (b || Infinity);
+    }
     function episodeItem(entry, parent, parentId) {
         const season = episodeNumber(entry.season), episode = episodeNumber(entry.episode);
         const result = { id: key(['series', entry.id, unpack(parentId, 2)[1]]),
@@ -979,6 +982,7 @@ export function createSource(configuration, sourceHost) {
             seasonId: season === undefined ? undefined : key([parentId, String(season)]), season: season, episode: episode,
             overview: words(entry.overview) || '', thumbTag: image(entry.thumbnail), posterTag: image(parent.poster),
             premiereDate: words(entry.released) };
+        if (time(entry.released) > Date.now()) result.virtual = true;
         if (lookupOnly('series', entry.id)) result.playable = false;
         return result;
     }
@@ -2198,7 +2202,7 @@ export function createSource(configuration, sourceHost) {
         },
         seasons: (args, host) => meta({ itemId: args.seriesId }, host).then(value => {
             const numbers = Array.from(new Set(episodesOf(value).map(entry => episodeNumber(entry.season)))).filter(number => number !== undefined);
-            numbers.sort((a, b) => a - b);
+            numbers.sort(seasonOrder);
             return localPage(numbers, args, number => ({
                 id: key([args.seriesId, String(number)]), title: number === 0 ? 'Specials' : 'Season ' + number,
                 type: 'Season', season: number, seriesId: args.seriesId }));
@@ -2207,6 +2211,8 @@ export function createSource(configuration, sourceHost) {
             const season = args.seasonId ? unpack(args.seasonId, 2) : null;
             if (season && (season.length !== 2 || season[0] !== args.seriesId || episodeNumber(season[1]) === undefined)) fail('invalid_item_id');
             const videos = episodesOf(value).filter(entry => !season || episodeNumber(entry.season) === Number(season[1]));
+            videos.sort((a, b) => seasonOrder(episodeNumber(a.season), episodeNumber(b.season))
+                || (episodeNumber(a.episode) ?? Infinity) - (episodeNumber(b.episode) ?? Infinity));
             const series = unpack(args.seriesId, 2)[1];
             const session = config.account, loaded = session ? libraryItems(host).then(items => starting.then(() => items.get(series)), error => {
                 if (cancelled(error)) throw error;
