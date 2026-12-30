@@ -698,6 +698,16 @@ const cases = {
     failedSwitch(f) {
         return report(f, 'stop', 2, 0, { failed: true }).then(() => check(!f.puts.length));
     },
+    // Spool closes a play it never saw a place of, such as a source that stopped answering.
+    failedStop(f) {
+        return report(f, 'start', 0, 700).then(() => {
+            f.now += minute;
+            return report(f, 'stop', 0, 0, { failed: true });
+        }).then(() => check(f.saved() === 700000)).then(() => {
+            f.now += minute;
+            return report(f, 'stop', 0, 900, { failed: true });
+        }).then(() => check(f.saved() === 900000));
+    },
     reset(f) {
         series(f).state.timeWatched = 2000000;
         return mark(f, 1, false).then(() => report(f, 'start', 1, 0)).then(() => check(!series(f).state.flaggedWatched));

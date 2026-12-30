@@ -2132,6 +2132,8 @@ export function createSource(configuration, sourceHost) {
             if (!config.account) fail('unsupported_capability');
             if (!['start', 'progress', 'stop'].includes(args.event)) fail('invalid_report');
             const position = positionMs(args.positionTicks);
+            // Spool ends a play that never told it a place with 0. The entry keeps the place it has.
+            if (args.failed && !position) return {};
             const playerDuration = args.runtimeTicks !== undefined && args.runtimeTicks !== null ? positionMs(args.runtimeTicks) : 0;
             if (args.deviceAt !== undefined && (!Number.isSafeInteger(args.deviceAt) || args.deviceAt <= 0)) fail('invalid_request');
             if (lastTracks && lastTracks.itemId === args.itemId && lastTracks.variantId === args.variantId)
