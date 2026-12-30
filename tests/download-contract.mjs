@@ -95,6 +95,7 @@ export function runDownloadContract() {
                 ['a name without a size', file('/b', 'film.mkv', 'g1080'), file('/z', 'film.mkv', 'g720')],
                 ['a name in the same group', file('/b', 'film.mkv', 'g1080'), file('/z', 'film.mkv', 'g1080')],
                 ['another group', file('/b', 'film.mkv', 'g1080', 1080), file('/z', 'film.mkv', 'g720', 1080)],
+                ['no group at all', file('/b', 'film.mkv', undefined, 1080), file('/z', 'film.mkv', undefined, 1080)],
                 ['the same words', { name: 'HD', url: media + '/play.mkv?id=1' }, { name: 'HD', url: media + '/play.mkv?id=2' }]
             ];
             return other.reduce((before, row) => before.then(() => {

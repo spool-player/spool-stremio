@@ -1171,7 +1171,7 @@ export function createSource(configuration, sourceHost) {
                 choice = rows.find(row => row.id === id) || parts[2] && rows.find(row => {
                     const hints = (row.stream || {}).behaviorHints || {};
                     return same(row, 0, 1) && same(row, 2, 3) && (typeof row.stream.infoHash === 'string'
-                        || same(row, 1, 2) && words(hints.filename) && finiteSize(hints.videoSize));
+                        || parts[1] && same(row, 1, 2) && words(hints.filename) && finiteSize(hints.videoSize));
                 });
             }
             if (choice || like && !parts[1]) return choice;
