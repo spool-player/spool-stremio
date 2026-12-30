@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 import { runBingeContract } from './binge-contract.mjs';
 import { createSource } from '../logic/provider.mjs';
+import { runDownloadContract } from './download-contract.mjs';
 import { runHardeningContract } from './hardening-contract.mjs';
 import { runAccountContract } from './account-contract.mjs';
 import { runCatalogueContract } from './catalogue-contract.mjs';
@@ -300,5 +301,5 @@ export function run() {
                 'partial response content length is not the complete representation size');
             check(JSON.stringify(logs).indexOf('private') < 0 && JSON.stringify(logs).indexOf(hash) < 0, 'operational logging excludes secrets and hashes');
         }).then(() => catalogPaginationContract()).then(() => runHardeningContract())
-        .then(() => runAccountContract()).then(() => runCatalogueContract()).then(() => runProgressContract()).then(() => runWatchedContract()).then(runSafetyContract).then(runBingeContract);
+        .then(() => runAccountContract()).then(() => runCatalogueContract()).then(() => runProgressContract()).then(() => runWatchedContract()).then(runSafetyContract).then(runBingeContract).then(runDownloadContract);
 }

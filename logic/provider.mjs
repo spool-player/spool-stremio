@@ -166,6 +166,23 @@ function catalogFingerprint(rows) {
     for (let index = 0; index < ids.length; ++index) hash = (Math.imul(hash, 31) + ids.charCodeAt(index)) >>> 0;
     return hash;
 }
+function fingerprint(text) {
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; ++index) hash = Math.imul(hash ^ text.charCodeAt(index), 0x01000193);
+    return (hash >>> 0).toString(36);
+}
+// Names a stream so that a later list, also after a restart, finds the same file: the add-on, its release group,
+// the file, and the very link. Links expire and change their place in the list, and one in a saved ID could hold a
+// key, so all of it is hashed. The file part is empty where nothing but the link tells files apart.
+function streamId(addonId, stream) {
+    const hints = object(stream.behaviorHints) ? stream.behaviorHints : {};
+    const url = words(stream.url) || '', query = url.indexOf('?');
+    const said = [words(stream.name), words(stream.title), words(stream.description)].join('\n').slice(0, 500);
+    const file = typeof stream.infoHash === 'string' ? key([stream.infoHash.toLowerCase(), String(stream.fileIdx)])
+        : words(hints.filename) ? key([words(hints.filename), finiteSize(hints.videoSize)])
+            : query < 0 || said.trim() ? key([query < 0 ? url : url.slice(0, query), said]) : '';
+    return [addonId, words(hints.bingeGroup) || '', file, url].map(part => part && fingerprint(part)).join('.');
+}
 // stremio-core's is_resource_supported: a resource object names its own types (none means none) and
 // replaces the manifest's ID prefixes; an empty prefix list accepts every ID.
 function prefixed(prefixes, id) { return !prefixes || !prefixes.length || prefixes.some(prefix => id.startsWith(prefix)); }
@@ -677,7 +694,7 @@ export function createSource(configuration, sourceHost) {
         skipped: saved ? skippedList(stored.skipped) : [] };
     const streams = new Map(), torrents = new Map(), torrentCreates = new Map(), metadata = new Map(), catalogues = new Map();
     const writes = new Map(), reports = new Map();
-    let streamGeneration = 0, setupGeneration = 0, signin = null, blocked = [], artworkSave = false, accountOrder = [], orderFailed = false;
+    let setupGeneration = 0, signin = null, blocked = [], artworkSave = false, accountOrder = [], orderFailed = false;
     let library = { account: null, items: undefined, fetched: 0, pending: undefined };
     function current(snapshot) {
         if (config !== snapshot) fail('configuration_changed');
@@ -1035,14 +1052,21 @@ export function createSource(configuration, sourceHost) {
         sourceHost.emit('configuration', { releases: { user: config.account && config.account.user,
             items: Array.from(releases.values()) } });
     }
-    function streamList(args, host, refresh, release) {
+    function streamList(args, host, refresh, release, maxAge) {
         const parts = unpack(args.itemId, 2);
-        return cached(streams, release ? key([parts, release.addon]) : key(parts), host, (network, snapshot, previous) => {
+        return cached(streams, release ? key([parts, release.addon]) : key(parts), host, (network, snapshot) => {
             const candidates = snapshot.addons.filter(addon => (!release || addon.manifest.id === release.addon)
                 && supports(addon, 'stream', parts[0], parts[1]));
-            const rows = [], errors = [], connections = [];
-            const prior = new Map((previous || []).map(row => [row.identity, row.id]));
-            const seen = new Set();
+            const rows = [], errors = [], connections = [], failed = new Map();
+            // Add-ons whose streams are missing here only because they did not answer.
+            rows.failed = failed;
+            const seen = new Set(), ids = new Map();
+            // Two rows alike in everything a file can be told by.
+            function unique(id) {
+                const count = ids.get(id) || 0;
+                ids.set(id, count + 1);
+                return count ? id + '~' + count : id;
+            }
             let chain = Promise.resolve();
             candidates.forEach((addon, addonIndex) => {
                 let waiting;
@@ -1065,7 +1089,7 @@ export function createSource(configuration, sourceHost) {
                             catch (error) { reason = error.message; }
                         } else if (torrent && !snapshot.server) reason = 'streaming_server_required';
                         else if (!torrent && !reason) reason = 'unsupported_stream';
-                        rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity,
+                        rows.push({ id: unique(streamId(addon.manifest.id, stream)), identity: identity,
                             title: words(stream.name) || words(stream.title) || 'Stream ' + (index + 1),
                             addonId: addon.manifest.id, detail: words(stream.description) || words(stream.title) || '', addon: addon.manifest.name,
                             direct: direct, headers: headers, kind: torrent ? 'Torrent' : direct ? 'HTTP' : 'Unsupported',
@@ -1074,7 +1098,10 @@ export function createSource(configuration, sourceHost) {
                 }).catch(error => {
                     if (cancelled(error) || error.message === 'configuration_changed') throw error;
                     if (waiting && error.message === 'redirect_origin_not_allowed') connections.push({ name: addon.manifest.name, origin: waiting });
-                    else errors.push(error.message);
+                    else {
+                        errors.push(error.message);
+                        failed.set(addon.manifest.id, error.message);
+                    }
                     log(network, 'warn', 'Add-on stream request failed', { code: error.message });
                 });
             });
@@ -1089,7 +1116,7 @@ export function createSource(configuration, sourceHost) {
                     const identity = key(['connection', entry.name, entry.origin]);
                     if (seen.has(identity)) return;
                     seen.add(identity);
-                    rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity, title: entry.name,
+                    rows.push({ id: unique(fingerprint(identity)), identity: identity, title: entry.name,
                         detail: entry.origin, addon: '', kind: 'Add-on', disabled: true, reason: 'connection_required', origin: entry.origin });
                 });
                 // With nothing playable, the stream add-ons Spool could not use say why, as entries of their own.
@@ -1099,14 +1126,14 @@ export function createSource(configuration, sourceHost) {
                     const identity = key(['connection', entry.name, entry.origin]);
                     if (seen.has(identity)) return;
                     seen.add(identity);
-                    rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity, title: entry.name,
+                    rows.push({ id: unique(fingerprint(identity)), identity: identity, title: entry.name,
                         detail: entry.origin, addon: '', kind: 'Add-on', disabled: true, reason: 'connection_required', origin: entry.origin });
                 });
                 streamNotices(snapshot).forEach(notice => {
                     const identity = key(['notice', notice.name, notice.reason]);
                     if (seen.has(identity)) return;
                     seen.add(identity);
-                    rows.push({ id: prior.get(identity) || String(++streamGeneration), identity: identity, title: notice.name, detail: '',
+                    rows.push({ id: unique(fingerprint(identity)), identity: identity, title: notice.name, detail: '',
                         addon: '', kind: 'Add-on', disabled: true, reason: notice.reason });
                 });
                 if (!rows.length) {
@@ -1115,7 +1142,7 @@ export function createSource(configuration, sourceHost) {
                 }
                 return rows;
             });
-        }, refresh);
+        }, refresh, maxAge);
     }
     // Stream add-ons of the account that Spool skipped or that wait for a connection grant. Local Files is
     // in every account and never usable here, so it would only hide that no stream add-on is installed.
@@ -1129,6 +1156,23 @@ export function createSource(configuration, sourceHost) {
             if (!choice) fail('selected_variant_unavailable');
             if (choice.disabled) fail(choice.reason);
             return choice;
+        });
+    }
+    // The row a download saved, `like` the first episode's for the others of a season. Links in an old list have expired.
+    function savedStream(args, host, id, like) {
+        return streamList(args, host, false, undefined, 5 * 60 * 1000).then(rows => {
+            const parts = String(id).split('~')[0].split('.');
+            const same = (row, from, to) => row.stream && row.id.split('~')[0].split('.').slice(from, to).join('.') === parts.slice(from, to).join('.');
+            let choice;
+            if (parts.length === 4 && like) {
+                if (parts[1]) choice = rows.find(row => !row.disabled && same(row, 0, 2));
+            } else if (parts.length === 4) {
+                const alike = parts[2] ? rows.filter(row => same(row, 0, 1) && same(row, 2, 3)) : [];
+                choice = rows.find(row => row.id === id) || (alike.length === 1 ? alike[0] : alike.find(row => same(row, 1, 2)
+                    && words((row.stream.behaviorHints || {}).filename)));
+            }
+            if (choice || like && !parts[1]) return choice;
+            rows.failed.forEach((code, addonId) => { if (fingerprint(addonId) === parts[0]) fail(code); });
         });
     }
     function torrentFiles(choice, host) {
@@ -1246,7 +1290,7 @@ export function createSource(configuration, sourceHost) {
         if (!download && args.forceTranscode) fail('transcode_unavailable');
         const snapshot = config;
         const parts = unpack(args.itemId, 2);
-        const picker = { pick: { kind: 'stream', itemId: args.itemId, download: !!download } };
+        const picker = { pick: { kind: 'stream', itemId: args.itemId, download: !!download, lasting: true } };
         const release = !download && args.autoAdvance === true && preferred(parts);
         if (args.stream) {
             // A consent answer resumes the matched row. A fresh picker answer always wins, even on Next.
@@ -1254,8 +1298,22 @@ export function createSource(configuration, sourceHost) {
             const auto = cachedAuto && cachedAuto.value && cachedAuto.value.find(row =>
                 row.id === args.stream && matchesRelease(row, release));
             if (auto) return open(auto, args.file, subtitleLookup(parts, host, snapshot, true)).catch(fallback);
+            if (download) return savedStream(args, host, args.stream).then(choice => {
+                if (!choice) fail('selected_variant_unavailable');
+                if (choice.disabled) fail(choice.reason);
+                return open(choice, args.file);
+            });
             return chosen(args, host).then(choice => open(choice, args.file));
         }
+        if (download && object(args.follow) && typeof args.follow.stream === 'string')
+            return savedStream(args, host, args.follow.stream, true).then(choice => {
+                if (!choice) return picker;
+                if (choice.kind !== 'Torrent') return open(choice).then(plan => answered(plan, { stream: choice.id }));
+                return torrentFiles(choice, host).then(files => {
+                    const file = fileOf(files);
+                    return file ? open(choice, file.id).then(plan => answered(plan, { stream: choice.id, file: file.id })) : picker;
+                });
+            });
         if (!release) return Promise.resolve(picker);
         const lookup = subtitleLookup(parts, host, snapshot, true);
         // Only this add-on can match. The picker still fetches the full list on a miss.
@@ -1264,10 +1322,12 @@ export function createSource(configuration, sourceHost) {
             if (!choice) return picker;
             if (choice.kind !== 'Torrent') return open(choice, undefined, lookup);
             return torrentFiles(choice, host).then(files => {
-                const file = files.find(row => row.recommended) || (files.length === 1 && files[0]);
+                const file = fileOf(files);
                 return file ? open(choice, file.id, lookup) : picker;
             });
         }).catch(fallback);
+        function fileOf(files) { return files.find(row => row.recommended) || (files.length === 1 && files[0]); }
+        function answered(plan, answer) { return plan.pick ? plan : Object.assign({ answer: answer }, plan); }
         function fallback(error) {
             if (cancelled(error) || error.message === 'configuration_changed') throw error;
             return picker;
@@ -1277,10 +1337,10 @@ export function createSource(configuration, sourceHost) {
             if (browser && (choice.kind !== 'HTTP' || Object.keys(choice.headers || {}).length))
                 fail('download_unavailable');
             if (choice.kind === 'Torrent' && (file === undefined || file === null)) return { pick: { kind: 'torrent', itemId: args.itemId,
-                stream: choice.id, download: !!download } };
+                stream: choice.id, download: !!download, lasting: true } };
             function consent(origin) {
                 return { pick: { kind: 'consent', itemId: args.itemId, stream: choice.id,
-                    file: file === undefined ? null : file, origin: origin, download: !!download } };
+                    file: file === undefined ? null : file, origin: origin, download: !!download, lasting: true } };
             }
             // Debrid and other resolver links answer with a redirect to their CDN. The player would follow it
             // unchecked, so it is followed here: each new host needs the same consent as a stream host, and the
@@ -1305,6 +1365,8 @@ export function createSource(configuration, sourceHost) {
                     const response = final.response, origin = parseUrl(final.url).origin;
                     result = Object.assign({}, result, { url: final.url, origin: origin, headers: final.headers });
                     if (response.status === 405 || response.status === 501) fail('media_head_unsupported');
+                    // The list is fresh and its link is refused: a download can only take another stream.
+                    if (download && [401, 403, 404, 410].indexOf(response.status) >= 0) fail('selected_variant_unavailable');
                     successful(response);
                     if (response.status === 204 || response.status === 205) fail('media_empty');
                     const headers = response.headers || {};

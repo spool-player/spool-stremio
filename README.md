@@ -176,7 +176,10 @@ provider code and add-ons. Spool's reviewed in-process provider model is documen
 picker chooses the endpoint, headers and original container; HEAD checks reject redirects and
 playlist/text responses. A known positive file size is required from HEAD or torrent metadata.
 HLS/DASH, unknown filename containers, unknown sizes and expired links are not offered as
-downloaded files. Native Spool owns transfer, cancellation and storage. No `downloadTranscode`,
+downloaded files. A stream's ID is made of hashes of its add-on, release group, file and link, so a
+download that goes on after a break or a restart finds the same file in a fresh list, whatever its link and
+place are by then; if it is gone, Spool asks again. The other episodes of a season take the stream with the
+same add-on and release group as the first answer, or ask if there is none. Native Spool owns transfer, cancellation and storage. No `downloadTranscode`,
 quality-control, preview or speed-test capability is claimed; watch state is offered only to
 signed-in accounts. Direct HTTP media and
 external-server original torrent files are supported; no fake server transcoding is implemented.
