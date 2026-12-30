@@ -5,8 +5,15 @@ not a fork of an existing media-server provider. It speaks the Stremio add-on HT
 and delegates torrents to an external Stremio-compatible streaming server that you run.
 No default add-ons, embedded torrent engine or on-device encoding are included.
 
-Release **0.2.8** adds **Download in browser** on supported desktops. Choose a direct file
-that needs no extra headers. Add-ons may include a signed link. Torrents are unsupported.
+Release **0.2.10** adds:
+
+- The next episode plays from the same release, and Spool finds the stream of a saved
+  download again. It asks when it cannot tell which file was meant.
+- Finished episodes are ticked in Stremio and the series moves on, also after watching
+  offline.
+- **Download in browser** on supported desktops. Choose a direct file that needs no extra
+  headers. Add-ons may include a signed link. Torrents are unsupported.
+- Episodes come in the right order, and search shows results from every add-on.
 
 Release **0.2.0** signs in with a Stremio account by default: add-ons, library and watch progress
 come from the account. Manual add-on URLs remain available without an account.
