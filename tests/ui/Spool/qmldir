@@ -5,3 +5,6 @@ MenuRow 1.0 MenuRow.qml
 ActionButton 1.0 ActionButton.qml
 singleton Metrics 1.0 Metrics.qml
 singleton InputKeys 1.0 InputKeys.qml
+TextFieldRow 1.0 TextFieldRow.qml
+singleton Theme 1.0 Theme.qml
+singleton Typography 1.0 Typography.qml

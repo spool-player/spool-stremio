@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: 0BSD
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import Spool
 
@@ -323,17 +322,55 @@ FocusScope {
             })
         }
     }
-    ScrollView {
+    // Plain QtQuick: Spool's desktop packages leave out the style that QtQuick.Controls loads there,
+    // and a page that imports it does not open.
+    component UrlLines: TextEdit {
+        id: lines
+        property string placeholderText: ""
+        wrapMode: TextEdit.WrapAnywhere
+        selectByMouse: true
+        activeFocusOnTab: true
+        clip: true
+        inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText | Qt.ImhSensitiveData
+        color: Theme.textPrimary
+        selectionColor: Theme.accent
+        selectedTextColor: Theme.accentText
+        font.family: Typography.sans
+        font.hintingPreference: Typography.sansHinting
+        font.pixelSize: Metrics.bodySizePx
+        renderType: Theme.normalTextRenderType
+        padding: Metrics.scaled(14)
+        Rectangle {
+            z: -1
+            anchors.fill: parent
+            color: lines.activeFocus ? Theme.bgRaised : Theme.bgPanel
+            radius: Theme.radiusMedium
+            border.width: lines.activeFocus ? Theme.focusBorderWidth : 1
+            border.color: lines.activeFocus ? Theme.accent : Theme.border
+        }
+        AppText {
+            anchors.fill: parent
+            anchors.margins: lines.padding
+            visible: lines.length === 0 && lines.preeditText.length === 0
+            text: lines.placeholderText
+            color: Theme.textMuted
+            elide: Text.ElideRight
+        }
+    }
+
+    Flickable {
         id: signInView
         anchors.fill: parent
-        contentWidth: availableWidth
+        contentWidth: width
         contentHeight: signInColumn.implicitHeight + Metrics.pageMarginPx * 2
         visible: root.view === "signIn"
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
         ColumnLayout {
             id: signInColumn
-            x: (signInView.availableWidth - width) / 2
+            x: (signInView.width - width) / 2
             y: Metrics.pageMarginPx
-            width: Math.max(0, Math.min(signInView.availableWidth - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
+            width: Math.max(0, Math.min(signInView.width - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
             spacing: Metrics.scaled(12)
             AppText {
                 text: root.reconnecting ? "Sign in to Stremio again" : "Sign in to Stremio"
@@ -417,17 +454,19 @@ FocusScope {
             }
         }
     }
-    ScrollView {
+    Flickable {
         id: accountView
         anchors.fill: parent
-        contentWidth: availableWidth
+        contentWidth: width
         contentHeight: accountColumn.implicitHeight + Metrics.pageMarginPx * 2
         visible: root.view === "account"
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
         ColumnLayout {
             id: accountColumn
-            x: (accountView.availableWidth - width) / 2
+            x: (accountView.width - width) / 2
             y: Metrics.pageMarginPx
-            width: Math.max(0, Math.min(accountView.availableWidth - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
+            width: Math.max(0, Math.min(accountView.width - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
             spacing: Metrics.scaled(12)
             AppText {
                 text: "Stremio account"
@@ -514,17 +553,19 @@ FocusScope {
             }
         }
     }
-    ScrollView {
+    Flickable {
         id: manualView
         anchors.fill: parent
-        contentWidth: availableWidth
+        contentWidth: width
         contentHeight: manualColumn.implicitHeight + Metrics.pageMarginPx * 2
         visible: root.view === "manual"
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
         ColumnLayout {
             id: manualColumn
-            x: (manualView.availableWidth - width) / 2
+            x: (manualView.width - width) / 2
             y: Metrics.pageMarginPx
-            width: Math.max(0, Math.min(manualView.availableWidth - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
+            width: Math.max(0, Math.min(manualView.width - Metrics.pageMarginPx * 2, Metrics.scaled(760)))
             spacing: Metrics.scaled(12)
             AppText {
                 text: root.provider && root.provider.role === "settings" ? "Manage Stremio add-ons" :
@@ -550,36 +591,17 @@ FocusScope {
             AppText {
                 text: "Add-on manifest URLs — one per line"
             }
-            TextArea {
+            UrlLines {
                 id: addons
                 Layout.fillWidth: true
                 Layout.preferredHeight: Metrics.scaled(130)
                 placeholderText: "https://your-addon.example/manifest.json"
                 enabled: !root.busy
                 onTextChanged: root.reviewOrigins = []
-                wrapMode: TextEdit.WrapAnywhere
-                selectByMouse: true
-                activeFocusOnTab: true
                 Accessible.name: "Add-on manifest URLs"
-                inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText | Qt.ImhSensitiveData
-                color: Theme.textPrimary
-                placeholderTextColor: Theme.textMuted
-                selectionColor: Theme.accent
-                selectedTextColor: Theme.accentText
-                font.family: Typography.sans
-                font.hintingPreference: Typography.sansHinting
-                font.pixelSize: Metrics.bodySizePx
-                renderType: Theme.normalTextRenderType
-                padding: Metrics.scaled(14)
                 KeyNavigation.priority: KeyNavigation.BeforeItem
                 KeyNavigation.tab: serverField
                 KeyNavigation.backtab: cancelButton
-                background: Rectangle {
-                    color: addons.activeFocus ? Theme.bgRaised : Theme.bgPanel
-                    radius: Theme.radiusMedium
-                    border.width: addons.activeFocus ? Theme.focusBorderWidth : 1
-                    border.color: addons.activeFocus ? Theme.accent : Theme.border
-                }
             }
             SecondaryText {
                 Layout.fillWidth: true
@@ -602,36 +624,17 @@ FocusScope {
             AppText {
                 text: "Additional trusted add-on/image/media origins — optional, one per line"
             }
-            TextArea {
+            UrlLines {
                 id: images
                 Layout.fillWidth: true
                 Layout.preferredHeight: Metrics.scaled(85)
                 placeholderText: "https://images.example.org"
                 enabled: !root.busy
                 onTextChanged: root.reviewOrigins = []
-                wrapMode: TextEdit.WrapAnywhere
-                selectByMouse: true
-                activeFocusOnTab: true
                 Accessible.name: "Additional trusted origins"
-                inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText | Qt.ImhSensitiveData
-                color: Theme.textPrimary
-                placeholderTextColor: Theme.textMuted
-                selectionColor: Theme.accent
-                selectedTextColor: Theme.accentText
-                font.family: Typography.sans
-                font.hintingPreference: Typography.sansHinting
-                font.pixelSize: Metrics.bodySizePx
-                renderType: Theme.normalTextRenderType
-                padding: Metrics.scaled(14)
                 KeyNavigation.priority: KeyNavigation.BeforeItem
                 KeyNavigation.tab: cancelButton
                 KeyNavigation.backtab: serverField
-                background: Rectangle {
-                    color: images.activeFocus ? Theme.bgRaised : Theme.bgPanel
-                    radius: Theme.radiusMedium
-                    border.width: images.activeFocus ? Theme.focusBorderWidth : 1
-                    border.color: images.activeFocus ? Theme.accent : Theme.border
-                }
             }
             SecondaryText {
                 Layout.fillWidth: true

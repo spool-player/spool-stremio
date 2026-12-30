@@ -14,6 +14,7 @@ Release **0.2.10** adds:
 - **Download in browser** on supported desktops. Choose a direct file that needs no extra
   headers. Add-ons may include a signed link. Torrents are unsupported.
 - Episodes come in the right order, and search shows results from every add-on.
+- The page that connects Stremio opens in Spool's packages for Linux.
 
 Release **0.2.0** signs in with a Stremio account by default: add-ons, library and watch progress
 come from the account. Manual add-on URLs remain available without an account.
@@ -208,6 +209,7 @@ build/sdk/provider-contract-runner tests/contract.mjs
 QV4_FORCE_INTERPRETER=1 build/sdk/provider-contract-runner tests/contract.mjs
 node tests/network-smoke.mjs
 QT_QPA_PLATFORM=offscreen qmltestrunner -import tests/ui -input tests/ui/tst_picker.qml
+QT_QPA_PLATFORM=offscreen qmltestrunner -import tests/ui -input tests/ui/tst_addons.qml
 VERSION=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')
 python3 sdk/spool-provider.py build . --output "dist/spool.stremio-$VERSION.szo"
 python3 sdk/spool-provider.py validate "dist/spool.stremio-$VERSION.szo"
@@ -222,9 +224,10 @@ real file choice, finite download rejection and concurrent requests.
 The network smoke drives HTTP through a local legal-content add-on/server protocol fixture,
 consumes the negotiated bytes, and with `--live` checks Cinemeta's real manifest/catalog/meta/search.
 It is a protocol fixture, not a claim that a torrent engine or mpv was tested.
-The screen test (Qt 6.5 or later) drives the stream picker as a viewer does, against stand-ins for
-the Spool components it imports (`tests/ui/Spool`) and a scripted provider: a stream on an allowed
-host plays at once, a new host asks first, and one choice sends one answer.
+The screen tests (Qt 6.5 or later) drive the pages as a viewer does, against stand-ins for
+the Spool components they import (`tests/ui/Spool`) and a scripted provider: a stream on an allowed
+host plays at once, a new host asks first, and one choice sends one answer; add-on links typed on
+several lines are sent, without QtQuick.Controls, whose style Spool's desktop packages leave out.
 
 For native account/QML/download testing, keep the same fixture running:
 
