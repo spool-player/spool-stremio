@@ -1167,9 +1167,12 @@ export function createSource(configuration, sourceHost) {
             if (parts.length === 4 && like) {
                 if (parts[1]) choice = rows.find(row => !row.disabled && same(row, 0, 2));
             } else if (parts.length === 4) {
-                const alike = parts[2] ? rows.filter(row => same(row, 0, 1) && same(row, 2, 3)) : [];
-                choice = rows.find(row => row.id === id) || (alike.length === 1 ? alike[0] : alike.find(row => same(row, 1, 2)
-                    && words((row.stream.behaviorHints || {}).filename)));
+                // On a new link only a torrent's hash, or a name with its size in the same group, is surely that file.
+                choice = rows.find(row => row.id === id) || parts[2] && rows.find(row => {
+                    const hints = (row.stream || {}).behaviorHints || {};
+                    return same(row, 0, 1) && same(row, 2, 3) && (typeof row.stream.infoHash === 'string'
+                        || same(row, 1, 2) && words(hints.filename) && finiteSize(hints.videoSize));
+                });
             }
             if (choice || like && !parts[1]) return choice;
             rows.failed.forEach((code, addonId) => { if (fingerprint(addonId) === parts[0]) fail(code); });

@@ -90,6 +90,37 @@ export function runDownloadContract() {
             return fails(() => download(1, { stream: saved }), 'selected_variant_unavailable');
         }).then(() => {
             refused = 0;
+            // The chosen release is gone, and another one looks like it. A name alone does not make it the same file.
+            const other = [
+                ['a name without a size', file('/b', 'film.mkv', 'g1080'), file('/z', 'film.mkv', 'g720')],
+                ['a name in the same group', file('/b', 'film.mkv', 'g1080'), file('/z', 'film.mkv', 'g1080')],
+                ['another group', file('/b', 'film.mkv', 'g1080', 1080), file('/z', 'film.mkv', 'g720', 1080)],
+                ['the same words', { name: 'HD', url: media + '/play.mkv?id=1' }, { name: 'HD', url: media + '/play.mkv?id=2' }]
+            ];
+            return other.reduce((before, row) => before.then(() => {
+                lists = { first: [row[1]] };
+                return rows(1);
+            }).then(items => {
+                saved = items[0].id;
+                lists.first = [row[2]];
+                return download(1, { stream: saved }).then(() => check(false, 'took another release: ' + row[0]),
+                    error => check(error.message === 'selected_variant_unavailable', row[0] + ': ' + error.message));
+            }), Promise.resolve());
+        }).then(() => {
+            // A torrent's hash is the file, whatever the add-on calls its group today.
+            lists = { first: [{ name: 'T', infoHash: hash, fileIdx: 1, behaviorHints: { bingeGroup: 'g' } }] };
+            files = [{ name: 'e1.mkv', length: 5 }];
+            return rows(1);
+        }).then(items => {
+            saved = items[0].id;
+            lists.first[0].behaviorHints.bingeGroup = 'h';
+            return download(1, { stream: saved, file: '0' });
+        }).then(plan => {
+            check(plan.url === server + '/' + hash + '/0', 'the same torrent in another group');
+            lists = { first: [file('/b', 'film.mkv', 'g1080', 1080)] };
+            return rows(1);
+        }).then(items => {
+            saved = items[0].id;
             // The next episodes take the like of the first one's answer.
             lists = { first: [file('/2/720', 'e2.720p.mkv', 'g720', 7), file('/2/1080', 'e2.1080p.mkv', 'g1080', 8)],
                 second: [file('/2/other', 'e2.other.mkv', 'g1080', 9)] };
